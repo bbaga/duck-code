@@ -174,7 +174,7 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
     const count = (sel) => page.evaluate(`document.querySelectorAll(${q(sel)}).length`);
     // Scroll both ends into view first; a later scroll would move the first point.
     const center = (sel, scroll = true) => page.evaluate(`(() => { const el = document.querySelector(${q(sel)});
-      if (${scroll}) el.scrollIntoView({ block: "center", inline: "center" }); const r = el.getBoundingClientRect();
+      if (${scroll}) el.scrollIntoView({ block: "nearest", inline: "nearest" }); const r = el.getBoundingClientRect();
       return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
     const showTab = async (tab) => {
       await click("#tab" + tab);
@@ -227,9 +227,9 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
     await page.evaluate(`(() => {
       const dt = new DataTransfer();
       document.querySelector('.cvPalItem[data-type=backend-implementor]').dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
-      // A free point: right of every node, in the row of the first node.
+      // A free point: below every node, in the column of the first node.
       const rects = [...document.querySelectorAll('.cvNode rect')].map((r) => r.getBoundingClientRect());
-      const free = { x: Math.max(...rects.map((r) => r.right)) + 40 + 95, y: Math.min(...rects.map((r) => r.top)) + 34 };
+      const free = { x: Math.min(...rects.map((r) => r.left)) + 95, y: Math.max(...rects.map((r) => r.bottom)) + 30 + 34 };
       document.querySelector('.cvBox').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: free.x, clientY: free.y }));
     })()`);
     await page.waitFor("!!document.querySelector('.cvNode[data-node=backend-implementor]')");
