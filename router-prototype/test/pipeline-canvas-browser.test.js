@@ -172,13 +172,38 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
     const q = (sel) => JSON.stringify(sel);
     const click = (sel) => page.evaluate(`document.querySelector(${q(sel)}).click()`);
     const count = (sel) => page.evaluate(`document.querySelectorAll(${q(sel)}).length`);
-    const center = (sel) => page.evaluate(`(() => { const r = document.querySelector(${q(sel)}).getBoundingClientRect();
+    // Scroll both ends into view first; a later scroll would move the first point.
+    const center = (sel, scroll = true) => page.evaluate(`(() => { const el = document.querySelector(${q(sel)});
+      if (${scroll}) el.scrollIntoView({ block: "center", inline: "center" }); const r = el.getBoundingClientRect();
       return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
-    const editorText = async () => { await click("#tabText"); await page.waitFor("!document.getElementById('panelText').hidden");
-      const v = await page.evaluate("document.getElementById('editor').value"); await click("#tabVisual");
-      await page.waitFor("!document.getElementById('panelVisual').hidden && document.querySelectorAll('.cvNode').length > 0"); return v; };
+    const showTab = async (tab) => {
+      await click("#tab" + tab);
+      await page.waitFor(`!document.getElementById('panel${tab}').hidden && ${tab === "Visual" ? "document.querySelectorAll('.cvNode').length > 0" : "true"}`);
+    };
+    // The text of the editor. The canvas writes it after an answer of the server: poll until ok(text).
+    const editorText = async (ok = () => true) => {
+      let text = "";
+      for (let i = 0; i < 100; i++) {
+        await showTab("Text");
+        text = await page.evaluate("document.getElementById('editor').value");
+        await showTab("Visual");
+        if (ok(text)) return text;
+        await page.evaluate("new Promise((r) => setTimeout(r, 100))");
+      }
+      throw new Error("The text did not reach the expected state:\n" + text);
+    };
+    const hasText = (re) => editorText((x) => re.test(x));
+    const lacksText = (re) => editorText((x) => !re.test(x));
+    const dialogOpen = () => page.waitFor("(() => { const h = document.querySelector('.cvDialog[open] h2');"
+      + " return !!h && h.textContent === 'What type of interaction does this arrow represent?' && !!document.querySelector('.cvDialog[open] input'); })()");
+    const dump = () => page.evaluate(`JSON.stringify({ arrows: [...document.querySelectorAll('.cvArrow')].map((g) => g.dataset.arrow),
+      anchors: [...document.querySelectorAll('.cvAnchor')].map((c) => { const r = c.getBoundingClientRect();
+        return c.closest('[data-node]').dataset.node + '/' + c.dataset.anchor + '@' + Math.round(r.left) + ',' + Math.round(r.top); }),
+      dialog: !!document.querySelector('.cvDialog[open]') })`);
     const drag = async (from, to, drop = true) => {
-      const a = await center(from), b = await center(to);
+      await center(to);
+      await center(from);
+      const a = await center(from, false), b = await center(to, false);
       await page.mouse("mouseMoved", a.x, a.y);
       await page.mouse("mousePressed", a.x, a.y);
       await page.mouse("mouseMoved", (a.x + b.x) / 2, (a.y + b.y) / 2);
@@ -189,6 +214,7 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
     const check = (name) => page.evaluate(`(() => { const i = document.querySelector('.cvDialog input[value=${name}]'); i.click(); })()`);
     const dialogGone = () => page.waitFor("!document.querySelector('.cvDialog')");
     await page.setViewport(1280, 1000);
+    try {
     await page.waitFor("!!document.querySelector('button[data-name=minimal]')");
     await page.evaluate(`fetch('/api/pipelines/minimal/duplicate', { method: 'POST',
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ newName: 'connect-copy' }) })`);
@@ -201,8 +227,10 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
     await page.evaluate(`(() => {
       const dt = new DataTransfer();
       document.querySelector('.cvPalItem[data-type=backend-implementor]').dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
-      const box = document.querySelector('.cvBox').getBoundingClientRect();
-      document.querySelector('.cvBox').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: box.left + 500, clientY: box.top + 250 }));
+      // A free point: right of every node, in the row of the first node.
+      const rects = [...document.querySelectorAll('.cvNode rect')].map((r) => r.getBoundingClientRect());
+      const free = { x: Math.max(...rects.map((r) => r.right)) + 40 + 95, y: Math.min(...rects.map((r) => r.top)) + 34 };
+      document.querySelector('.cvBox').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt, clientX: free.x, clientY: free.y }));
     })()`);
     await page.waitFor("!!document.querySelector('.cvNode[data-node=backend-implementor]')");
     const impl = "backend-implementor";
@@ -211,7 +239,7 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
 
     // Planner -> new node: start, feedback, accept are valid; report is not.
     await drag(anchorOf("planner", "right"), anchorOf(impl, "left"));
-    await page.waitFor("!!document.querySelector('.cvDialog[open] input')");
+    await dialogOpen();
     assert.equal(await page.evaluate("document.querySelector('.cvDialog h2').textContent"), "What type of interaction does this arrow represent?");
     assert.deepEqual(await choices(), ["accept", "feedback", "start"]);
     assert.equal(await page.evaluate("document.querySelector('.cvOk').disabled"), true);
@@ -219,22 +247,23 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
     assert.equal(await page.evaluate("document.querySelector('.cvOk').disabled"), false);
     await click(".cvOk");
     await dialogGone();
-    assert.match(await editorText(), new RegExp("planner -> " + impl + ": start"));
+    await hasText(new RegExp("planner -> " + impl + ": start"));
     assert.equal(await count(".cvTemp"), 0, "the temporary arrow is gone");
 
     // New node -> planner: report.
     await drag(anchorOf(impl, "left"), anchorOf("planner", "right"));
-    await page.waitFor("!!document.querySelector('.cvDialog[open] input')");
+    await dialogOpen();
     assert.ok((await choices()).includes("report"));
     await check("report");
     await click(".cvOk");
     await dialogGone();
     await page.waitFor(`!!document.querySelector('[data-arrow="${impl}->planner:report"]')`);
+    await hasText(new RegExp(impl + " -> planner: report"));
 
     // Cancel changes nothing.
     const textBefore = await editorText();
     await drag(anchorOf("planner", "right"), anchorOf(impl, "left"));
-    await page.waitFor("!!document.querySelector('.cvDialog[open]')");
+    await dialogOpen();
     await click(".cvCancel");
     await dialogGone();
     assert.equal(await editorText(), textBefore);
@@ -251,7 +280,7 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
 
     // The same anchor pair again: start is already there; add feedback.
     await drag(anchorOf("planner", "right"), anchorOf(impl, "left"));
-    await page.waitFor("!!document.querySelector('.cvDialog[open] input')");
+    await dialogOpen();
     assert.ok((await choices()).includes("start:disabled:checked"), JSON.stringify(await choices()));
     assert.match(await page.evaluate("document.querySelector('.cvDialog').textContent"), /already on this arrow/);
     await check("feedback");
@@ -262,7 +291,7 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
       await page.evaluate(`document.querySelector('[data-arrow="${key}"]').dispatchEvent(new MouseEvent('click', { bubbles: true }))`);
       assert.equal(await page.evaluate(`[...document.querySelectorAll('.cvArrow.sel')].map((g) => g.dataset.arrow).join()`), key);
     }
-    assert.match(await editorText(), new RegExp("planner -> " + impl + ": start, feedback"));
+    await hasText(new RegExp("planner -> " + impl + ": start, feedback"));
 
     // Delete only feedback.
     await page.evaluate(`document.querySelector('[data-arrow="planner->${impl}:feedback"]').dispatchEvent(new MouseEvent('click', { bubbles: true }))`);
@@ -271,13 +300,13 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
 
     // Double-click start, uncheck it: the edge is gone.
     await page.evaluate(`document.querySelector('[data-arrow="planner->${impl}:start"]').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`);
-    await page.waitFor("!!document.querySelector('.cvDialog[open] input')");
+    await dialogOpen();
     assert.ok((await choices()).includes("start:checked"));
     await check("start");
     await click(".cvOk");
     await dialogGone();
     await page.waitFor(`!document.querySelector('[data-from=planner][data-to=${impl}]')`);
-    assert.doesNotMatch(await editorText(), new RegExp("planner -> " + impl));
+    await lacksText(new RegExp("planner -> " + impl));
 
     // The keyboard path: select a node, "c", arrow keys, Enter.
     await page.evaluate(`document.querySelector('.cvNode[data-node=planner] rect').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }))`);
@@ -285,10 +314,14 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
     assert.equal(await count(".cvNode.target"), 1);
     await page.press("ArrowRight");
     await page.press("Enter");
-    await page.waitFor("!!document.querySelector('.cvDialog[open] input')");
+    await dialogOpen();
     await page.press("Escape");
     await dialogGone();
     assert.deepEqual(await page.evaluate("window.__errs"), []);
+    } catch (e) {
+      e.message += "\nCanvas state: " + await dump().catch(() => "(not readable)");
+      throw e;
+    }
   } finally {
     if (page) await page.close();
     await checks.removeManaged(fx.url, ["connect-copy"]);
