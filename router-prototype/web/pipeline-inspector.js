@@ -288,7 +288,12 @@
       const bad = idProblem(model, node.id, v, palette.nodeKeys.idPattern);
       problem.textContent = bad;
       if (bad || v === node.id) return;
-      change((m) => renameNode(m, node.id, v)).then(() => renameLayout(model.name, node.id, v));
+      change((m) => renameNode(m, node.id, v)).then(() => {
+        renameLayout(model.name, node.id, v);
+        // The canvas clears its selection when the old id is gone. Select the renamed node again.
+        const renamed = document.querySelector("[data-node=\"" + v + "\"]");
+        if (renamed) renamed.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
     });
     panel.append(idControl);
     panel.append(selectControl("type", "node.type", node.type || "", [...(type ? [] : [[node.type || "", node.type || "(none)"]]),
@@ -387,7 +392,8 @@
     }
   }
 
-  // The page calls show() after it mounts the canvas, for the panel of an empty selection.
+  // The page calls show() right after it mounts the canvas, when nothing is selected. A later notification of
+  // the canvas has a newer sequence number and wins, so show() never replaces a panel of a real selection.
   function show(model, readOnly) {
     state.readOnly = !!readOnly;
     for (const k of Object.keys(promptModes)) delete promptModes[k];

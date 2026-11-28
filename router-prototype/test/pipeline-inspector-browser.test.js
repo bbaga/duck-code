@@ -32,8 +32,17 @@ test("inspector: pipeline panel, node panel, rename, text round trip, arrow pane
     // Sets an input and fires the events of a user: input, then change (leaving the input).
     const setValue = (k, value) => page.evaluate(`(() => { const e = document.querySelector(${q(key(k))});
       e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); })()`);
-    const yaml = async () => { await click("#tabText"); await page.waitFor("document.getElementById('panelText').hidden === false");
-      const text = await page.evaluate("document.getElementById('editor').value"); await click("#tabVisual"); return text; };
+    // Switching to Text and back mounts a new canvas. Wait for it: its panel is the pipeline panel.
+    const yaml = async () => {
+      await click("#tabText");
+      await page.waitFor("document.getElementById('panelText').hidden === false");
+      const text = await page.evaluate("document.getElementById('editor').value");
+      await page.evaluate("window.__oldSvg = document.querySelector('.cvSvg')");
+      await click("#tabVisual");
+      await page.waitFor("document.querySelector('.cvSvg') && document.querySelector('.cvSvg') !== window.__oldSvg"
+        + " && document.querySelector('#inspectorHost h2') && document.querySelector('#inspectorHost h2').textContent === 'Pipeline'");
+      return text;
+    };
     const selectNode = (id) => page.evaluate(`document.querySelector('.cvNode[data-node=${id}] rect').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }))`);
     await page.setViewport(1280, 1000);
 
@@ -81,6 +90,7 @@ test("inspector: pipeline panel, node panel, rename, text round trip, arrow pane
     await setValue("node.id", "worker");
     await page.waitFor("!!document.querySelector('.cvNode[data-node=worker]') && !document.querySelector('.cvNode[data-node=impl]')");
     assert.ok(await page.evaluate("document.querySelectorAll('[data-from=worker], [data-to=worker]').length > 0"));
+    await page.waitFor("document.querySelector('#inspectorHost h2').textContent === 'Node worker'"); // the renamed node stays selected
 
     // The text shows each change and no default values.
     const text = await yaml();
@@ -106,12 +116,21 @@ test("inspector: pipeline panel, node panel, rename, text round trip, arrow pane
     await page.waitFor(`!document.querySelector(${q(key("node.model.text"))})`);
     assert.doesNotMatch(await yaml(), /model: my-model/);
 
-    // An arrow: from, to and the interactions.
-    await page.evaluate("document.querySelector('[data-arrow]').dispatchEvent(new MouseEvent('click', { bubbles: true }))");
-    await page.waitFor("document.querySelector('#inspectorHost h2').textContent === 'Arrow'");
-    const dl = await page.evaluate("document.querySelector('#inspectorHost dl').textContent");
-    assert.match(dl, /from/);
-    assert.match(dl, /interaction/);
+    // An arrow: click the wide transparent click target. The panel shows from, to and the interactions.
+    const arrow = await page.evaluate("(() => { const g = document.querySelector('[data-arrow]');"
+      + " return { from: g.dataset.from, to: g.dataset.to, interaction: g.dataset.interaction }; })()");
+    const arrowPanel = `(() => { const h = document.querySelector('#inspectorHost h2'); const d = document.querySelector('#inspectorHost dl');
+      return !!h && h.textContent === 'Arrow' && !!d && d.textContent.includes(${JSON.stringify(arrow.from)})
+        && d.textContent.includes(${JSON.stringify(arrow.to)}) && d.textContent.includes(${JSON.stringify(arrow.interaction)}); })()`;
+    await page.evaluate("document.querySelector('[data-arrow] .cvHit').dispatchEvent(new MouseEvent('click', { bubbles: true }))");
+    await page.waitFor(arrowPanel);
+    assert.match(await page.evaluate("document.querySelector('#inspectorHost dl').textContent"), /from/);
+
+    // A change that redraws keeps the arrow selected and the arrow panel shown.
+    await page.evaluate("pipelineCanvas.applyChange((m) => ({ ...m, description: 'Changed while an arrow is selected' }))");
+    await page.waitFor("document.getElementById('saveBtn') && !document.getElementById('saveBtn').disabled");
+    assert.equal(await page.evaluate(arrowPanel), true, "the arrow panel stays after a redraw");
+    assert.equal(await page.evaluate("document.querySelector('[data-arrow].sel') !== null"), true);
 
     // A built-in pipeline: all inputs are disabled.
     await click("button[data-name=default]");
