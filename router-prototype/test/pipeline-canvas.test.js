@@ -65,7 +65,8 @@ test("anchorOffsets: two arrows in and two out at one anchor have four offsets",
   const routes = c.anchorOffsets(arrows, layout);
   const atA = [routes["a->b:x"].fromOffset, routes["a->b:y"].fromOffset, routes["b->a:x"].toOffset, routes["b->a:y"].toOffset];
   assert.equal(new Set(atA).size, 4);
-  assert.deepEqual([...atA].sort((p, q) => p - q), [-12, -4, 4, 12], "steps of 8 px around the anchor");
+  assert.deepEqual([...atA].sort((p, q) => p - q), [-21, -7, 7, 21], "steps of 14 px around the anchor");
+  assert.ok(atA.sort((p, q) => p - q).every((v, i, all) => !i || v - all[i - 1] >= 10), "more than the 10 px hit area");
   const again = c.anchorOffsets(arrows, layout);
   assert.deepEqual(again, routes, "same input, same offsets");
 });
@@ -150,4 +151,32 @@ test("rememberAnchors keeps the anchors of old arrows; pruneLayout removes those
   assert.deepEqual(next.arrows["planner->impl:feedback"], pair);
   const pruned = c.pruneLayout(next, c.removeArrow(model1, "planner", "impl", "start"));
   assert.deepEqual(Object.keys(pruned.arrows), ["planner->impl:feedback"], "start is gone, feedback stays");
+});
+
+test("arrowBow and labelPosition: arrows at one anchor part in the middle, labels are outside the node boxes", () => {
+  const boxes = [box(0, 0), box(400, 0)];
+  const stored = { fromAnchor: "right", toAnchor: "left" };
+  const names = ["accept", "feedback", "start"];
+  const arrows = names.map((n) => ({ key: "a->b:" + n, from: "a", to: "b", interaction: n }));
+  const layout = { nodes: { a: boxes[0], b: boxes[1] }, arrows: Object.fromEntries(arrows.map((a) => [a.key, stored])) };
+  const routes = c.anchorOffsets(arrows, layout);
+  const placed = [];
+  const middles = [];
+  for (const a of arrows) {
+    const p1 = c.offsetPoint(boxes[0], "right", routes[a.key].fromOffset), p2 = c.offsetPoint(boxes[1], "left", routes[a.key].toOffset);
+    const bow = c.arrowBow(routes[a.key], p1, p2);
+    middles.push(c.arrowCurve(p1, "right", p2, "left", 0.5, bow).labelY);
+    // t0 = 0.02 would put the label inside the first node: it must move along the path
+    const width = a.interaction.length * 7 + 10;
+    const spot = c.labelPosition(p1, "right", p2, "left", bow, 0.02, boxes, width, placed);
+    placed.push({ x: spot.x, y: spot.y, width });
+    for (const b of boxes) {
+      const apart = spot.x + width / 2 < b.x || spot.x - width / 2 > b.x + b.width || spot.y + 8 < b.y || spot.y - 8 > b.y + b.height;
+      assert.ok(apart, a.key + " label " + JSON.stringify(spot));
+    }
+  }
+  assert.ok(middles.every((y, i) => !i || y - middles[i - 1] >= 20), "the middles are far apart: " + middles);
+  for (const [i, p] of placed.entries()) {
+    for (const o of placed.slice(i + 1)) assert.ok(Math.abs(p.x - o.x) >= (p.width + o.width) / 2 || Math.abs(p.y - o.y) >= 16, "labels apart");
+  }
 });

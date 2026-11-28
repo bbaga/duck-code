@@ -57,7 +57,7 @@ test("visual editor: palette drop, text round trip, arrows, delete, save, broken
     assert.ok(await page.evaluate("!!document.getElementById('inspectorHost')"));
     assert.equal(await count(".cvArrow"), 8);
     assert.equal(await count("[data-from=planner][data-to=impl]"), 3, "one arrow for each interaction");
-    assert.deepEqual(await page.evaluate("[...document.querySelectorAll('[data-from=planner][data-to=impl] text')].map((x) => x.textContent)"),
+    assert.deepEqual(await page.evaluate("[...document.querySelectorAll('.cvLabel')].filter((l) => /^planner->impl:/.test(l.dataset.label)).map((l) => l.querySelector('text')).map((x) => x.textContent)"),
       ["start", "feedback", "accept"]);
     assert.equal(await page.evaluate("document.querySelector('.cvPalette h2').textContent"), "Node types");
     assert.equal(await page.evaluate("[...document.querySelectorAll('.cvPalette h3')].pop().textContent"), "Base types");
@@ -212,6 +212,17 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
     };
     const choices = () => page.evaluate("[...document.querySelectorAll('.cvDialog input')].map((i) => i.value + (i.disabled ? ':disabled' : '') + (i.checked ? ':checked' : ''))");
     const check = (name) => page.evaluate(`(() => { const i = document.querySelector('.cvDialog input[value=${name}]'); i.click(); })()`);
+    // A real click at the middle of the path of an arrow.
+    const clickArrow = async (key) => {
+      const at = await page.evaluate(`(() => { const path = document.querySelector('[data-arrow="${key}"] .cvHit');
+        path.scrollIntoView({ block: "nearest", inline: "nearest" });
+        const pt = path.getPointAtLength(path.getTotalLength() / 2), m = path.getScreenCTM();
+        return { x: m.a * pt.x + m.c * pt.y + m.e, y: m.b * pt.x + m.d * pt.y + m.f }; })()`);
+      await page.mouse("mouseMoved", at.x, at.y);
+      await page.mouse("mousePressed", at.x, at.y);
+      await page.mouse("mouseReleased", at.x, at.y);
+    };
+    const selected = () => page.evaluate("[...document.querySelectorAll('.cvArrow.sel')].map((g) => g.dataset.arrow).join()");
     const dialogGone = () => page.waitFor("!document.querySelector('.cvDialog')");
     await page.setViewport(1280, 1000);
     try {
@@ -247,6 +258,7 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
     assert.equal(await page.evaluate("document.querySelector('.cvOk').disabled"), false);
     await click(".cvOk");
     await dialogGone();
+    assert.equal(await page.evaluate("document.activeElement.dataset.node"), "planner", "the focus goes to the source node");
     await hasText(new RegExp("planner -> " + impl + ": start"));
     assert.equal(await count(".cvTemp"), 0, "the temporary arrow is gone");
 
@@ -287,14 +299,26 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
     await click(".cvOk");
     await dialogGone();
     await page.waitFor(`!!document.querySelector('[data-arrow="planner->${impl}:feedback"]')`);
-    for (const key of [`planner->${impl}:start`, `planner->${impl}:feedback`, `${impl}->planner:report`]) {
-      await page.evaluate(`document.querySelector('[data-arrow="${key}"]').dispatchEvent(new MouseEvent('click', { bubbles: true }))`);
-      assert.equal(await page.evaluate(`[...document.querySelectorAll('.cvArrow.sel')].map((g) => g.dataset.arrow).join()`), key);
+    const three = [`planner->${impl}:start`, `planner->${impl}:feedback`, `${impl}->planner:report`];
+    for (const key of three) {
+      await clickArrow(key);
+      assert.equal(await selected(), key, "a real click at the middle of the path selects only this arrow");
+    }
+    // Each label is inside the canvas, outside the nodes, and apart from the other labels.
+    const boxes = await page.evaluate(`(() => { const r = (el) => { const b = el.getBoundingClientRect(); return { l: b.left, t: b.top, r: b.right, b: b.bottom }; };
+      return { svg: r(document.querySelector('.cvSvg')), nodes: [...document.querySelectorAll('.cvNode rect')].map(r),
+        labels: [...document.querySelectorAll('.cvLabel')].map((g) => ({ key: g.dataset.label, ...r(g.querySelector('rect')) })) }; })()`);
+    const apart = (p, o) => p.r < o.l || p.l > o.r || p.b < o.t || p.t > o.b;
+    for (const [i, label] of boxes.labels.entries()) {
+      assert.ok(label.l >= boxes.svg.l && label.r <= boxes.svg.r && label.t >= boxes.svg.t && label.b <= boxes.svg.b, "inside the canvas: " + label.key);
+      for (const n of boxes.nodes) assert.ok(apart(label, n), "outside the nodes: " + label.key);
+      for (const other of boxes.labels.slice(i + 1)) assert.ok(apart(label, other), "labels do not overlap: " + label.key + " " + other.key + JSON.stringify([label, other, boxes.nodes]));
     }
     await hasText(new RegExp("planner -> " + impl + ": start, feedback"));
 
     // Delete only feedback.
-    await page.evaluate(`document.querySelector('[data-arrow="planner->${impl}:feedback"]').dispatchEvent(new MouseEvent('click', { bubbles: true }))`);
+    await clickArrow(`planner->${impl}:feedback`);
+    assert.equal(await selected(), `planner->${impl}:feedback`);
     await page.press("Delete");
     await page.waitFor(`!document.querySelector('[data-arrow="planner->${impl}:feedback"]') && !!document.querySelector('[data-arrow="planner->${impl}:start"]')`);
 

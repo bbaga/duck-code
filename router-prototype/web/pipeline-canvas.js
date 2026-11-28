@@ -8,7 +8,9 @@
   const NODE_SIZE = { width: 190, height: 68 };
   const ANCHORS = ["top", "right", "bottom", "left"];
   const OUTWARD = { top: [0, -1], right: [1, 0], bottom: [0, 1], left: [-1, 0] };
-  const OFFSET_STEP = 8;
+  const OFFSET_STEP = 14; // more than the 10 px hit area, so that the hit areas at one anchor do not overlap
+  const BOW_GAIN = 1.5; // the arrows at one anchor part more in the middle of the curve than at the anchor
+  const LABEL_HEIGHT = 16;
   const GRID = { x: 20, y: 20, stepX: 230, stepY: 100, columns: 4 };
   const LAYOUT_KEY = "duck.pipelineCanvas.";
   const NODE_TYPE_MIME = "application/x-duck-node-type";
@@ -104,15 +106,47 @@
 
   // A curve that leaves p1 away from its side and arrives at p2 from outside its side.
   // The label sits on the curve at parameter t.
-  function arrowCurve(p1, anchor1, p2, anchor2, t) {
-    const reach = Math.max(40, Math.hypot(p2.x - p1.x, p2.y - p1.y) / 3);
-    const c1 = { x: p1.x + OUTWARD[anchor1][0] * reach, y: p1.y + OUTWARD[anchor1][1] * reach };
-    const c2 = { x: p2.x + OUTWARD[anchor2][0] * reach, y: p2.y + OUTWARD[anchor2][1] * reach };
+  // `bow` shifts both control points sideways, so that arrows of one pair part in the middle.
+  function arrowCurve(p1, anchor1, p2, anchor2, t, bow = 0) {
+    const length = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+    const reach = Math.max(40, length / 3);
+    const side = length ? { x: -(p2.y - p1.y) / length * bow, y: (p2.x - p1.x) / length * bow } : { x: 0, y: 0 };
+    const c1 = { x: p1.x + OUTWARD[anchor1][0] * reach + side.x, y: p1.y + OUTWARD[anchor1][1] * reach + side.y };
+    const c2 = { x: p2.x + OUTWARD[anchor2][0] * reach + side.x, y: p2.y + OUTWARD[anchor2][1] * reach + side.y };
     const at = (k) => {
       const u = 1 - t;
       return u ** 3 * p1[k] + 3 * u * u * t * c1[k] + 3 * u * t * t * c2[k] + t ** 3 * p2[k];
     };
     return { d: `M${p1.x} ${p1.y} C${c1.x} ${c1.y} ${c2.x} ${c2.y} ${p2.x} ${p2.y}`, labelX: at("x"), labelY: at("y") };
+  }
+
+  // The sideways shift of the control points of an arrow. It follows the offsets at the two ends, so the
+  // arrows of one anchor keep their order and part further in the middle; they never cross.
+  function arrowBow(route, p1, p2) {
+    const length = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+    const side = length ? { x: -(p2.y - p1.y) / length, y: (p2.x - p1.x) / length } : { x: 0, y: 1 };
+    const axis = route.fromAnchor === "top" || route.fromAnchor === "bottom" ? { x: 1, y: 0 } : { x: 0, y: 1 };
+    const sign = Math.sign(side.x * axis.x + side.y * axis.y) || 1;
+    return sign * BOW_GAIN * (route.fromOffset + route.toOffset) / 2;
+  }
+
+  // The label of an arrow: the point of the curve nearest to t0 whose label box touches no node box
+  // and no label box in `placed` ({x, y, width}: the centre and the width).
+  function labelPosition(p1, anchor1, p2, anchor2, bow, t0, boxes, labelWidth, placed = []) {
+    const clear = (pt) => placed.every((o) => Math.abs(pt.x - o.x) >= (labelWidth + o.width) / 2 + 2 || Math.abs(pt.y - o.y) >= LABEL_HEIGHT + 2)
+      && pt.x - labelWidth / 2 >= 0 && pt.y - LABEL_HEIGHT / 2 >= 0 // inside the canvas
+      && boxes.every((b) => pt.x + labelWidth / 2 < b.x || pt.x - labelWidth / 2 > b.x + b.width
+      || pt.y + LABEL_HEIGHT / 2 < b.y || pt.y - LABEL_HEIGHT / 2 > b.y + b.height);
+    let best = null;
+    for (let step = 0; step <= 40; step++) {
+      for (const t of step ? [t0 + step * 0.02, t0 - step * 0.02] : [t0]) {
+        if (t < 0.05 || t > 0.95) continue;
+        const { labelX, labelY } = arrowCurve(p1, anchor1, p2, anchor2, t, bow);
+        best = best || { x: labelX, y: labelY };
+        if (clear({ x: labelX, y: labelY })) return { x: labelX, y: labelY, t };
+      }
+    }
+    return best;
   }
 
   // The first free cell of the grid, row by row.
@@ -196,7 +230,7 @@
   }
 
   const api = { NODE_SIZE, LAYOUT_KEY, NODE_TYPE_MIME, arrowKey, nextNodeId, anchorPoints, nearestAnchorPair, paletteGroups,
-    arrowsOf, anchorOffsets, offsetPoint, arrowCurve, nextFreePosition, addNode, removeNode, removeArrow, addInteractions, setInteractions, rememberAnchors, pruneLayout, layoutInput };
+    arrowsOf, anchorOffsets, offsetPoint, arrowCurve, arrowBow, labelPosition, nextFreePosition, addNode, removeNode, removeArrow, addInteractions, setInteractions, rememberAnchors, pruneLayout, layoutInput };
   if (!win || typeof document === "undefined") return api;
 
   // ---- DOM (browser only) ----
@@ -334,22 +368,33 @@
     return g;
   }
 
-  function drawArrow(a, route, boxes) {
+  function drawArrow(a, route, boxes, placed) {
     const p1 = offsetPoint(boxes[a.from], route.fromAnchor, route.fromOffset);
     const p2 = offsetPoint(boxes[a.to], route.toAnchor, route.toOffset);
-    const curve = arrowCurve(p1, route.fromAnchor, p2, route.toAnchor, 0.3 + 0.1 * (route.rank % 5));
+    const bow = arrowBow(route, p1, p2);
+    const curve = arrowCurve(p1, route.fromAnchor, p2, route.toAnchor, 0.5, bow);
     const style = win.pipelineUI.choreoStyle({ interactions: [a.interaction] });
     const g = make("svg:g", { class: "cvArrow", "data-arrow": a.key, "data-from": a.from, "data-to": a.to, "data-interaction": a.interaction,
       tabindex: "0", role: "button", "aria-label": "Arrow " + a.interaction + " from " + a.from + " to " + a.to });
     g.append(make("svg:path", { d: curve.d, class: win.pipelineUI.edgeClassName({ kind: "interaction", style, dashed: style === "rework" }),
       "marker-end": "url(#cvArrowHead)" }),
-    make("svg:path", { d: curve.d, class: "cvHit" }),
-    make("svg:text", { x: curve.labelX, y: curve.labelY, class: "pgEdgeLabel", "text-anchor": "middle", "dominant-baseline": "central" }, a.interaction));
+    make("svg:path", { d: curve.d, class: "cvHit" }));
     g.addEventListener("click", () => {
       select({ kind: "arrow", from: a.from, to: a.to, interaction: a.interaction });
       g.focus({ preventScroll: true });
     });
     g.addEventListener("dblclick", () => openInteractionDialog(a.from, a.to));
+    const width = a.interaction.length * 7 + 10;
+    const spot = labelPosition(p1, route.fromAnchor, p2, route.toAnchor, bow, 0.5 + route.fromOffset / OFFSET_STEP * 0.08, Object.values(boxes), width, placed);
+    placed.push({ x: spot.x, y: spot.y, width });
+    return { g, spot, width };
+  }
+
+  // The label: above arrows and nodes, with a background; it takes no pointer events.
+  function drawLabel(a, { spot, width }) {
+    const g = make("svg:g", { class: "cvLabel", "data-label": a.key });
+    g.append(make("svg:rect", { x: spot.x - width / 2, y: spot.y - LABEL_HEIGHT / 2, width, height: LABEL_HEIGHT, rx: 3 }),
+      make("svg:text", { x: spot.x, y: spot.y, class: "pgEdgeLabel", "text-anchor": "middle", "dominant-baseline": "central" }, a.interaction));
     return g;
   }
 
@@ -367,8 +412,11 @@
     svg.firstChild.append(marker);
     const arrows = arrowsOf(inst.model).filter((a) => boxes[a.from] && boxes[a.to]);
     const routes = anchorOffsets(arrows, { nodes: boxes, arrows: inst.layout.arrows });
-    for (const a of arrows) svg.append(drawArrow(a, routes[a.key], boxes));
+    const placed = [];
+    const drawn = arrows.map((a) => drawArrow(a, routes[a.key], boxes, placed));
+    for (const d of drawn) svg.append(d.g);
     for (const n of inst.model.nodes) svg.append(drawNode(n, boxes[n.id]));
+    arrows.forEach((a, i) => svg.append(drawLabel(a, drawn[i])));
     svg.addEventListener("click", (ev) => { if (ev.target === svg) select(null); });
     inst.box.textContent = "";
     inst.box.append(svg);
@@ -495,7 +543,14 @@
     form.lastChild.append(ok, cancel);
     dialog.append(form);
     ok.disabled = true;
-    const close = () => { dialog.close(); dialog.remove(); removeTemp(); };
+    // After a drag the focus goes to the source node, not to the tab that had it before.
+    const finish = () => {
+      dialog.close();
+      dialog.remove();
+      removeTemp();
+    };
+    const refocus = () => { const g = pair && inst && inst.svg.querySelector("[data-node=\"" + from + "\"]"); if (g) g.focus({ preventScroll: true }); };
+    const close = () => { finish(); refocus(); };
     cancel.addEventListener("click", close);
     dialog.addEventListener("cancel", (ev) => { ev.preventDefault(); close(); });
     document.body.append(dialog);
@@ -529,10 +584,9 @@
         const added = names.filter((n) => !r.current.includes(n));
         if (pair) inst.layout = rememberAnchors(inst.layout, from, to, added, pair);
         const fn = edit ? (m) => setInteractions(m, from, to, names) : (m) => addInteractions(m, from, to, names);
-        dialog.close();
-        dialog.remove();
-        removeTemp();
+        finish();
         applyChange(fn);
+        refocus();
       });
     } catch (e) {
       error.textContent = e.message;
