@@ -85,9 +85,16 @@
     return name;
   }
 
+  // True when the selected node or arrow is in the model.
+  function selectionExists(selection, model) {
+    if (!selection) return false;
+    if (selection.kind === "node") return model.nodes.some((n) => n.id === selection.id);
+    return model.edges.some((e) => e.from === selection.from && e.to === selection.to && e.interactions.includes(selection.interaction));
+  }
+
   const splitList = (text) => text.split(",").map((s) => s.trim()).filter(Boolean);
   const api = { DEBOUNCE_MS, isEmpty, setNodeKey, setPipelineKey, renameNode, idProblem, promptValue, promptMode, promptText,
-    rowsFromFields, fieldsFromRows, freeName, splitList };
+    rowsFromFields, fieldsFromRows, freeName, splitList, selectionExists };
   if (!win || typeof document === "undefined") return api;
 
   // ---- DOM (browser only) ----
@@ -392,12 +399,17 @@
     }
   }
 
-  // The page calls show() right after it mounts the canvas, when nothing is selected. A later notification of
-  // the canvas has a newer sequence number and wins, so show() never replaces a panel of a real selection.
-  function show(model, readOnly) {
+  // The page calls show() after it mounts a canvas ({ fresh: true }: the canvas has no selection). Any other
+  // call keeps the current selection while it is still in the model, and draws its panel with the new model.
+  // The pipeline panel shows when nothing is selected or the selected item is gone.
+  function show(model, readOnly, opts) {
     state.readOnly = !!readOnly;
-    for (const k of Object.keys(promptModes)) delete promptModes[k];
-    return render(null, JSON.parse(JSON.stringify(model)));
+    if (opts && opts.fresh) {
+      state.selection = null;
+      for (const k of Object.keys(promptModes)) delete promptModes[k];
+    }
+    const next = JSON.parse(JSON.stringify(model));
+    return render(selectionExists(state.selection, next) ? state.selection : null, next);
   }
 
   win.pipelineCanvas.onSelectionChange((selection, model) => render(selection, model));

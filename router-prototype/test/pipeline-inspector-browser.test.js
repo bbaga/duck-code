@@ -43,6 +43,9 @@ test("inspector: pipeline panel, node panel, rename, text round trip, arrow pane
         + " && document.querySelector('#inspectorHost h2') && document.querySelector('#inspectorHost h2').textContent === 'Pipeline'");
       return text;
     };
+    // The text writer answered: a request went out after mark(), and the check of the new text ended.
+    const mark = () => page.evaluate("window.__mark = window.__posts");
+    const settled = () => page.waitFor("window.__posts > window.__mark && !/Checking/.test(document.getElementById('saveWhy').textContent)");
     const selectNode = (id) => page.evaluate(`document.querySelector('.cvNode[data-node=${id}] rect').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }))`);
     await page.setViewport(1280, 1000);
 
@@ -54,6 +57,7 @@ test("inspector: pipeline panel, node panel, rename, text round trip, arrow pane
     await page.waitFor("!!document.querySelector('button[data-name=inspector-copy]')");
     await click("button[data-name=inspector-copy]");
     await page.waitFor("document.getElementById('editor') && /name: inspector-copy/.test(document.getElementById('editor').value)");
+    await page.evaluate("window.__posts = 0; const __f = window.fetch; window.fetch = (u, ...a) => { if (String(u).endsWith('/api/pipelines/text')) window.__posts++; return __f(u, ...a); };");
     await click("#tabVisual");
     await page.waitFor("document.querySelectorAll('.cvNode').length === 4 && !!document.querySelector('#inspectorHost h2')");
 
@@ -131,6 +135,98 @@ test("inspector: pipeline panel, node panel, rename, text round trip, arrow pane
     await page.waitFor("document.getElementById('saveBtn') && !document.getElementById('saveBtn').disabled");
     assert.equal(await page.evaluate(arrowPanel), true, "the arrow panel stays after a redraw");
     assert.equal(await page.evaluate("document.querySelector('[data-arrow].sel') !== null"), true);
+
+    // show() keeps a selection that is still in the model, and draws the pipeline panel when it is gone.
+    const model = "JSON.parse(JSON.stringify(window.__model))";
+    await page.evaluate("pipelineCanvas.onSelectionChange((s, m) => { window.__model = m; })");
+    await selectNode("worker");
+    await page.waitFor("document.querySelector('#inspectorHost h2').textContent === 'Node worker'");
+    await page.evaluate(`pipelineInspector.show(${model}, false)`);
+    await page.waitFor("document.querySelector('#inspectorHost h2').textContent === 'Node worker'");
+    await page.evaluate(`pipelineInspector.show(${model}, false)`);
+    assert.equal(await page.evaluate("document.querySelector('#inspectorHost h2').textContent"), "Node worker");
+    await page.evaluate(`pipelineInspector.show({ ...${model}, nodes: ${model}.nodes.filter((n) => n.id !== 'worker') }, false)`);
+    await page.waitFor("document.querySelector('#inspectorHost h2').textContent === 'Pipeline'");
+    await page.evaluate("document.querySelector('[data-arrow] .cvHit').dispatchEvent(new MouseEvent('click', { bubbles: true }))");
+    await page.waitFor("document.querySelector('#inspectorHost h2').textContent === 'Arrow'");
+    await page.evaluate(`pipelineInspector.show(${model}, false)`);
+    await page.waitFor("document.querySelector('#inspectorHost h2').textContent === 'Arrow'");
+
+    // "Edit interactions" shows only when the canvas has openInteractionDialog.
+    assert.equal(await page.evaluate("!pipelineCanvas.openInteractionDialog && !document.querySelector('#inspectorHost [data-k=\"arrow.edit\"]')"), true);
+    await page.evaluate("pipelineCanvas.openInteractionDialog = () => {}; pipelineInspector.show(window.__model, false)");
+    await page.waitFor("!!document.querySelector('#inspectorHost [data-k=\"arrow.edit\"]')");
+    await page.evaluate("delete pipelineCanvas.openInteractionDialog");
+
+    // A script node with an unknown key, made in the Text tab. 
+    await click("#tabText");
+    await page.evaluate(`(() => { const ta = document.getElementById('editor');
+      ta.value = ta.value.replace('  planner: { type: planner }\\n', '  planner: { type: planner }\\n  ci: { type: script-check, mystery: 7, checks: [worker], scripts: [{ name: unit, run: npm test }] }\\n');
+      ta.dispatchEvent(new Event('input')); })()`);
+    await page.evaluate("window.__oldSvg = document.querySelector('.cvSvg')");
+    await click("#tabVisual");
+    await page.waitFor("!!document.querySelector('.cvNode[data-node=ci]') && document.querySelector('.cvSvg') !== window.__oldSvg");
+    await selectNode("ci");
+    await page.waitFor("document.querySelector('#inspectorHost h2').textContent === 'Node ci'");
+    const unknown = await page.evaluate("document.querySelector('.insUnknown').textContent");
+    assert.match(unknown, /Unknown key/);
+    assert.match(unknown, /mystery: 7/);
+    assert.equal(await page.evaluate("!!document.querySelector('.insUnknown .warn') && !document.querySelector('.insUnknown input')"), true, "read-only row with a warning");
+
+    // The script section: one script with one env entry, repos, failFast, required and checkout.
+    assert.equal(await page.evaluate("document.querySelector('section[aria-label=\"Script settings\"]') !== null"), true);
+    await mark();
+    await setValue("node.scripts.0.cwd", "sub");
+    await setValue("node.scripts.0.timeout", "30");
+    await click(key("node.scripts.0.env.add"));
+    await page.waitFor(`!!document.querySelector(${q(key("node.scripts.0.env.0.value"))})`);
+    await setValue("node.scripts.0.env.0.name", "ci_mode");
+    await page.waitFor(`document.querySelector(${q(key("node.scripts.0.env.0.name"))}).value === 'CI_MODE'`);
+    await setValue("node.scripts.0.env.0.value", "fast");
+    await setValue("node.scripts.0.repos", "app, lib");
+    await setValue("node.failFast", "yes");
+    await setValue("node.required", "no");
+    await setValue("node.checkout", "clean");
+    await settled();
+    const scriptYaml = await yaml();
+    assert.match(scriptYaml, /failFast: true/);
+    assert.match(scriptYaml, /required: false/);
+    assert.match(scriptYaml, /checkout: clean/);
+    assert.match(scriptYaml, /CI_MODE: fast/);
+    assert.match(scriptYaml, /cwd: sub/);
+    assert.match(scriptYaml, /timeout: 30/);
+    assert.match(scriptYaml, /repos:/);
+    assert.match(scriptYaml, /mystery: 7/, "an unknown key stays");
+    assert.match(scriptYaml, /^# The order of the nodes/m, "a comment stays after a change in the panel");
+    // The only error is the unknown key that the test put in. The script keys give no error.
+    const errors = await page.evaluate("[...document.querySelectorAll('#errors li')].map((l) => l.textContent)");
+    assert.ok(errors.every((e) => /mystery/.test(e)), "no error for the script keys: " + errors.join(" | "));
+
+    // A rename to an id that does not match the pattern is refused with a message.
+    await selectNode("ci");
+    await page.waitFor("document.querySelector('#inspectorHost h2').textContent === 'Node ci'");
+    await setValue("node.id", "Bad Id");
+    await page.waitFor("document.querySelector('#inspectorHost .insErr').textContent.includes('must match')");
+    assert.ok(await page.evaluate("!!document.querySelector('.cvNode[data-node=ci]')"), "the node keeps its id");
+
+    // Debounce: a typed text applies after about 400 ms, and the focus stays in the input.
+    await selectNode("planner");
+    await page.waitFor("document.querySelector('#inspectorHost h2').textContent === 'Node planner'");
+    await page.evaluate(`(() => { const e = document.querySelector(${q(key("node.maxRounds"))}); e.focus(); window.__p0 = window.__posts;
+      e.value = '3'; e.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await new Promise((resolve) => setTimeout(resolve, 150)); // the one fixed wait: inside the debounce window
+    assert.equal(await page.evaluate("window.__posts === window.__p0"), true, "no write before the debounce time");
+    await page.waitFor("window.__posts > window.__p0");
+    await page.waitFor(`document.activeElement && document.activeElement.getAttribute('data-k') === 'node.maxRounds'`);
+    assert.match(await yaml(), /maxRounds: 3/);
+
+    // defaults.prompt in file mode writes { file }.
+    await setValue("pipe.prompt", "file");
+    await page.waitFor(`!!document.querySelector(${q(key("pipe.prompt.file"))})`);
+    await mark();
+    await setValue("pipe.prompt.file", "docs/prompt.md");
+    await settled();
+    assert.match(await yaml(), /file: docs\/prompt\.md/);
 
     // A built-in pipeline: all inputs are disabled.
     await click("button[data-name=default]");

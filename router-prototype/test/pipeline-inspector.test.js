@@ -68,3 +68,11 @@ test("freeName and splitList", () => {
   assert.equal(ins.freeName("field", ["field", "field-2"]), "field-3");
   assert.deepEqual(ins.splitList(" a, b ,,c"), ["a", "b", "c"]);
 });
+
+test("selectionExists finds a node and an arrow in the model", () => {
+  assert.equal(ins.selectionExists(null, model()), false);
+  assert.equal(ins.selectionExists({ kind: "node", id: "b" }, model()), true);
+  assert.equal(ins.selectionExists({ kind: "node", id: "gone" }, model()), false);
+  assert.equal(ins.selectionExists({ kind: "arrow", from: "a", to: "b", interaction: "start" }, model()), true);
+  assert.equal(ins.selectionExists({ kind: "arrow", from: "a", to: "b", interaction: "accept" }, model()), false);
+});
