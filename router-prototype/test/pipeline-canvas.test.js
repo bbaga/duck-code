@@ -74,7 +74,7 @@ test("anchorOffsets: two arrows in and two out at one anchor have four offsets",
 test("anchorOffsets: a single arrow has no offset; without stored anchors the nearest pair is used", () => {
   const arrows = c.arrowsOf(model()).slice(3);
   const routes = c.anchorOffsets(arrows, { nodes: { impl: box(0, 0), check: box(400, 0) }, arrows: {} });
-  assert.deepEqual(routes["impl->check:report"], { fromAnchor: "right", toAnchor: "left", fromOffset: 0, toOffset: 0, rank: 0 });
+  assert.deepEqual(routes["impl->check:report"], { fromAnchor: "right", toAnchor: "left", fromOffset: 0, toOffset: 0, fromIndex: 0, toIndex: 0, rank: 0 });
 });
 
 test("offsetPoint and arrowCurve", () => {
@@ -179,4 +179,37 @@ test("arrowBow and labelPosition: arrows at one anchor part in the middle, label
   for (const [i, p] of placed.entries()) {
     for (const o of placed.slice(i + 1)) assert.ok(Math.abs(p.x - o.x) >= (p.width + o.width) / 2 || Math.abs(p.y - o.y) >= 16, "labels apart");
   }
+});
+
+test("anchorOffsets: 12 arrows on one anchor stay on the node side", () => {
+  const tall = { x: 0, y: 0, width: 190, height: 71 };
+  const arrows = Array.from({ length: 12 }, (_, i) => ({ key: "p->n" + i + ":start", from: "p", to: "n" + i, interaction: "start" }));
+  const nodes = { p: tall, ...Object.fromEntries(arrows.map((a, i) => [a.to, box(400, i * 100)])) };
+  const stored = { fromAnchor: "right", toAnchor: "left" };
+  const routes = c.anchorOffsets(arrows, { nodes, arrows: Object.fromEntries(arrows.map((a) => [a.key, stored])) });
+  const offsets = arrows.map((a) => routes[a.key].fromOffset);
+  assert.ok(offsets.every((o) => Math.abs(o) <= 71 / 2 - 6 + 1e-9), "within 29.5 px of the center: " + offsets);
+  assert.ok(Math.abs(offsets[1] - offsets[0]) < 14, "the step is smaller than 14 px");
+  assert.equal(c.anchorOffsets(arrows.slice(0, 2), { nodes, arrows: {} })[arrows[1].key].fromOffset > 0, true);
+});
+
+test("arrowCurve with an area: the control points are inside the canvas", () => {
+  const area = { width: 600, height: 400 };
+  const numbers = (d) => d.match(/-?[\d.]+/g).map(Number);
+  const cases = [
+    [{ x: 590, y: 34 }, "right", { x: 50, y: 300 }, "left"], // a node below and to the left
+    [{ x: 100, y: 0 }, "top", { x: 400, y: 0 }, "top"], // a node at the top edge
+  ];
+  for (const [p1, a1, p2, a2] of cases) {
+    const n = numbers(c.arrowCurve(p1, a1, p2, a2, 0.5, 60, area).d);
+    for (const [x, y] of [[n[2], n[3]], [n[4], n[5]]]) {
+      assert.ok(x >= 8 && x <= 592 && y >= 8 && y <= 392, "control point " + x + "," + y);
+    }
+  }
+});
+
+test("labelPosition: the label stays inside the right and bottom edges", () => {
+  const area = { width: 300, height: 100 };
+  const spot = c.labelPosition({ x: 0, y: 50 }, "right", { x: 400, y: 120 }, "left", 0, 0.9, [], 52, [], area);
+  assert.ok(spot.x + 26 <= 300 && spot.y + 8 <= 100, JSON.stringify(spot));
 });

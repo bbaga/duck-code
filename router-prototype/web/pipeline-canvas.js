@@ -9,6 +9,8 @@
   const ANCHORS = ["top", "right", "bottom", "left"];
   const OUTWARD = { top: [0, -1], right: [1, 0], bottom: [0, 1], left: [-1, 0] };
   const OFFSET_STEP = 14; // more than the 10 px hit area, so that the hit areas at one anchor do not overlap
+  const CORNER_MARGIN = 6; // an arrow end keeps this distance from the corners of its node side
+  const AREA_PADDING = 8; // the control points of a curve keep this distance from the canvas edge
   const BOW_GAIN = 1.5; // the arrows at one anchor part more in the middle of the curve than at the anchor
   const LABEL_HEIGHT = 16;
   const GRID = { x: 20, y: 20, stepX: 230, stepY: 100, columns: 4 };
@@ -83,15 +85,21 @@
     for (const a of arrows) {
       const stored = layout.arrows && layout.arrows[a.key];
       const pair = stored && stored.fromAnchor && stored.toAnchor ? stored : nearestAnchorPair(layout.nodes[a.from], layout.nodes[a.to]);
-      routes[a.key] = { fromAnchor: pair.fromAnchor, toAnchor: pair.toAnchor, fromOffset: 0, toOffset: 0, rank: 0 };
-      (ends[a.from + "/" + pair.fromAnchor] = ends[a.from + "/" + pair.fromAnchor] || []).push({ a, other: a.to, dir: "out" });
-      (ends[a.to + "/" + pair.toAnchor] = ends[a.to + "/" + pair.toAnchor] || []).push({ a, other: a.from, dir: "in" });
+      routes[a.key] = { fromAnchor: pair.fromAnchor, toAnchor: pair.toAnchor, fromOffset: 0, toOffset: 0, fromIndex: 0, toIndex: 0, rank: 0 };
+      (ends[a.from + "/" + pair.fromAnchor] = ends[a.from + "/" + pair.fromAnchor] || []).push({ a, other: a.to, dir: "out", node: a.from, anchor: pair.fromAnchor });
+      (ends[a.to + "/" + pair.toAnchor] = ends[a.to + "/" + pair.toAnchor] || []).push({ a, other: a.from, dir: "in", node: a.to, anchor: pair.toAnchor });
     }
     for (const list of Object.values(ends)) {
       list.sort((p, q) => compare(p.other, q.other) || compare(p.a.interaction, q.a.interaction) || compare(p.dir, q.dir));
+      // The step gets smaller when the arrows do not fit on the node side.
+      const box = layout.nodes[list[0].node];
+      const side = box ? (list[0].anchor === "top" || list[0].anchor === "bottom" ? box.width : box.height) : Infinity;
+      const step = list.length > 1 ? Math.min(OFFSET_STEP, (side - 2 * CORNER_MARGIN) / (list.length - 1)) : OFFSET_STEP;
       list.forEach(({ a, dir }, i) => {
         const route = routes[a.key];
-        route[dir === "out" ? "fromOffset" : "toOffset"] = (i - (list.length - 1) / 2) * OFFSET_STEP;
+        const index = i - (list.length - 1) / 2;
+        route[dir === "out" ? "fromOffset" : "toOffset"] = index * step;
+        route[dir === "out" ? "fromIndex" : "toIndex"] = index;
         if (dir === "out") route.rank = i;
       });
     }
@@ -107,12 +115,15 @@
   // A curve that leaves p1 away from its side and arrives at p2 from outside its side.
   // The label sits on the curve at parameter t.
   // `bow` shifts both control points sideways, so that arrows of one pair part in the middle.
-  function arrowCurve(p1, anchor1, p2, anchor2, t, bow = 0) {
+  function arrowCurve(p1, anchor1, p2, anchor2, t, bow = 0, area = null) {
     const length = Math.hypot(p2.x - p1.x, p2.y - p1.y);
     const reach = Math.max(40, length / 3);
     const side = length ? { x: -(p2.y - p1.y) / length * bow, y: (p2.x - p1.x) / length * bow } : { x: 0, y: 0 };
-    const c1 = { x: p1.x + OUTWARD[anchor1][0] * reach + side.x, y: p1.y + OUTWARD[anchor1][1] * reach + side.y };
-    const c2 = { x: p2.x + OUTWARD[anchor2][0] * reach + side.x, y: p2.y + OUTWARD[anchor2][1] * reach + side.y };
+    // With an area, the control points stay in it; the curve stays inside its control points.
+    const inside = (pt) => (area ? { x: Math.min(Math.max(pt.x, AREA_PADDING), Math.max(AREA_PADDING, area.width - AREA_PADDING)),
+      y: Math.min(Math.max(pt.y, AREA_PADDING), Math.max(AREA_PADDING, area.height - AREA_PADDING)) } : pt);
+    const c1 = inside({ x: p1.x + OUTWARD[anchor1][0] * reach + side.x, y: p1.y + OUTWARD[anchor1][1] * reach + side.y });
+    const c2 = inside({ x: p2.x + OUTWARD[anchor2][0] * reach + side.x, y: p2.y + OUTWARD[anchor2][1] * reach + side.y });
     const at = (k) => {
       const u = 1 - t;
       return u ** 3 * p1[k] + 3 * u * u * t * c1[k] + 3 * u * t * t * c2[k] + t ** 3 * p2[k];
@@ -127,21 +138,23 @@
     const side = length ? { x: -(p2.y - p1.y) / length, y: (p2.x - p1.x) / length } : { x: 0, y: 1 };
     const axis = route.fromAnchor === "top" || route.fromAnchor === "bottom" ? { x: 1, y: 0 } : { x: 0, y: 1 };
     const sign = Math.sign(side.x * axis.x + side.y * axis.y) || 1;
-    return sign * BOW_GAIN * (route.fromOffset + route.toOffset) / 2;
+    // The slots, not the offsets: a small end step does not make the middle of the path narrow.
+    return sign * BOW_GAIN * OFFSET_STEP * (route.fromIndex + route.toIndex) / 2;
   }
 
   // The label of an arrow: the point of the curve nearest to t0 whose label box touches no node box
   // and no label box in `placed` ({x, y, width}: the centre and the width).
-  function labelPosition(p1, anchor1, p2, anchor2, bow, t0, boxes, labelWidth, placed = []) {
+  function labelPosition(p1, anchor1, p2, anchor2, bow, t0, boxes, labelWidth, placed = [], area = null) {
     const clear = (pt) => placed.every((o) => Math.abs(pt.x - o.x) >= (labelWidth + o.width) / 2 + 2 || Math.abs(pt.y - o.y) >= LABEL_HEIGHT + 2)
       && pt.x - labelWidth / 2 >= 0 && pt.y - LABEL_HEIGHT / 2 >= 0 // inside the canvas
+      && (!area || (pt.x + labelWidth / 2 <= area.width && pt.y + LABEL_HEIGHT / 2 <= area.height))
       && boxes.every((b) => pt.x + labelWidth / 2 < b.x || pt.x - labelWidth / 2 > b.x + b.width
       || pt.y + LABEL_HEIGHT / 2 < b.y || pt.y - LABEL_HEIGHT / 2 > b.y + b.height);
     let best = null;
     for (let step = 0; step <= 40; step++) {
       for (const t of step ? [t0 + step * 0.02, t0 - step * 0.02] : [t0]) {
         if (t < 0.05 || t > 0.95) continue;
-        const { labelX, labelY } = arrowCurve(p1, anchor1, p2, anchor2, t, bow);
+        const { labelX, labelY } = arrowCurve(p1, anchor1, p2, anchor2, t, bow, area);
         best = best || { x: labelX, y: labelY };
         if (clear({ x: labelX, y: labelY })) return { x: labelX, y: labelY, t };
       }
@@ -368,11 +381,11 @@
     return g;
   }
 
-  function drawArrow(a, route, boxes, placed) {
+  function drawArrow(a, route, boxes, placed, area) {
     const p1 = offsetPoint(boxes[a.from], route.fromAnchor, route.fromOffset);
     const p2 = offsetPoint(boxes[a.to], route.toAnchor, route.toOffset);
     const bow = arrowBow(route, p1, p2);
-    const curve = arrowCurve(p1, route.fromAnchor, p2, route.toAnchor, 0.5, bow);
+    const curve = arrowCurve(p1, route.fromAnchor, p2, route.toAnchor, 0.5, bow, area);
     const style = win.pipelineUI.choreoStyle({ interactions: [a.interaction] });
     const g = make("svg:g", { class: "cvArrow", "data-arrow": a.key, "data-from": a.from, "data-to": a.to, "data-interaction": a.interaction,
       tabindex: "0", role: "button", "aria-label": "Arrow " + a.interaction + " from " + a.from + " to " + a.to });
@@ -385,7 +398,7 @@
     });
     g.addEventListener("dblclick", () => openInteractionDialog(a.from, a.to));
     const width = a.interaction.length * 7 + 10;
-    const spot = labelPosition(p1, route.fromAnchor, p2, route.toAnchor, bow, 0.5 + route.fromOffset / OFFSET_STEP * 0.08, Object.values(boxes), width, placed);
+    const spot = labelPosition(p1, route.fromAnchor, p2, route.toAnchor, bow, 0.5 + route.fromIndex * 0.08, Object.values(boxes), width, placed, area);
     placed.push({ x: spot.x, y: spot.y, width });
     return { g, spot, width };
   }
@@ -413,7 +426,7 @@
     const arrows = arrowsOf(inst.model).filter((a) => boxes[a.from] && boxes[a.to]);
     const routes = anchorOffsets(arrows, { nodes: boxes, arrows: inst.layout.arrows });
     const placed = [];
-    const drawn = arrows.map((a) => drawArrow(a, routes[a.key], boxes, placed));
+    const drawn = arrows.map((a) => drawArrow(a, routes[a.key], boxes, placed, { width, height }));
     for (const d of drawn) svg.append(d.g);
     for (const n of inst.model.nodes) svg.append(drawNode(n, boxes[n.id]));
     arrows.forEach((a, i) => svg.append(drawLabel(a, drawn[i])));

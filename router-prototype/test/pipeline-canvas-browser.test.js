@@ -201,9 +201,17 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
         return c.closest('[data-node]').dataset.node + '/' + c.dataset.anchor + '@' + Math.round(r.left) + ',' + Math.round(r.top); }),
       dialog: !!document.querySelector('.cvDialog[open]') })`);
     const drag = async (from, to, drop = true) => {
+      // The text check can change the error list above the canvas and move it: measure until the point is still.
       await center(to);
       await center(from);
-      const a = await center(from, false), b = await center(to, false);
+      let a = null, b = null;
+      for (let i = 0; i < 50; i++) {
+        const a1 = await center(from, false), b1 = await center(to, false);
+        await page.evaluate("new Promise((r) => setTimeout(r, 100))");
+        const a2 = await center(from, false), b2 = await center(to, false);
+        if (a1.x === a2.x && a1.y === a2.y && b1.x === b2.x && b1.y === b2.y) { a = a2; b = b2; break; }
+      }
+      assert.ok(a, "the canvas did not stop moving");
       await page.mouse("mouseMoved", a.x, a.y);
       await page.mouse("mousePressed", a.x, a.y);
       await page.mouse("mouseMoved", (a.x + b.x) / 2, (a.y + b.y) / 2);
@@ -341,6 +349,71 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
     await dialogOpen();
     await page.press("Escape");
     await dialogGone();
+
+    // Use case 3a: many arrows at one planner anchor. Each end lies on its node side; each path is inside the canvas.
+    const geometry = () => page.evaluate(`(() => {
+      const svg = document.querySelector('.cvSvg');
+      const boxes = Object.fromEntries([...document.querySelectorAll('.cvNode')].map((g) => { const r = g.querySelector('rect');
+        return [g.dataset.node, { x: +r.getAttribute('x'), y: +r.getAttribute('y'), w: +r.getAttribute('width'), h: +r.getAttribute('height') }]; }));
+      const arrows = [...document.querySelectorAll('.cvArrow')].map((g) => { const path = g.querySelector('path');
+        const n = path.getAttribute('d').match(/-?[\\d.]+/g).map(Number); const bb = path.getBBox();
+        return { key: g.dataset.arrow, from: g.dataset.from, to: g.dataset.to, start: { x: n[0], y: n[1] }, end: { x: n.at(-2), y: n.at(-1) },
+          bb: { l: bb.x, t: bb.y, r: bb.x + bb.width, b: bb.y + bb.height } }; });
+      return { W: +svg.getAttribute('width'), H: +svg.getAttribute('height'), boxes, arrows }; })()`);
+    const onSide = (pt, b) => {
+      const near = (a, v) => Math.abs(a - v) <= 0.5;
+      const inX = pt.x >= b.x - 0.5 && pt.x <= b.x + b.w + 0.5, inY = pt.y >= b.y - 0.5 && pt.y <= b.y + b.h + 0.5;
+      return (inY && (near(pt.x, b.x) || near(pt.x, b.x + b.w))) || (inX && (near(pt.y, b.y) || near(pt.y, b.y + b.h)));
+    };
+    const checkGeometry = (g, what) => {
+      for (const a of g.arrows) {
+        assert.ok(onSide(a.start, g.boxes[a.from]), what + ": start of " + a.key + " is off its node side " + JSON.stringify([a.start, g.boxes[a.from]]));
+        assert.ok(onSide(a.end, g.boxes[a.to]), what + ": end of " + a.key + " is off its node side " + JSON.stringify([a.end, g.boxes[a.to]]));
+        assert.ok(a.bb.l >= -0.5 && a.bb.t >= -0.5 && a.bb.r <= g.W + 0.5 && a.bb.b <= g.H + 0.5, what + ": " + a.key + " leaves the canvas " + JSON.stringify([a.bb, g.W, g.H]));
+      }
+    };
+    const dropNode = async (type) => {
+      await page.evaluate(`(() => {
+        const dt = new DataTransfer();
+        document.querySelector('.cvPalItem[data-type=${type}]').dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
+        const rects = [...document.querySelectorAll('.cvNode rect')].map((r) => r.getBoundingClientRect());
+        document.querySelector('.cvBox').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt,
+          clientX: Math.min(...rects.map((r) => r.left)) + 95, clientY: Math.max(...rects.map((r) => r.bottom)) + 64 }));
+      })()`);
+      await page.waitFor(`!!document.querySelector('.cvNode[data-node=${type}]')`);
+    };
+    await dropNode("frontend-implementor");
+    await dropNode("frontend-validator");
+    // Connect the right anchor of planner to every other node and choose every valid interaction.
+    for (const target of ["impl", "val", "integration", impl, "frontend-implementor", "frontend-validator"]) {
+      await drag(anchorOf("planner", "right"), anchorOf(target, "left"));
+      await page.waitFor("!!document.querySelector('.cvDialog[open] .cvChoices > *')");
+      const open = await page.evaluate("document.querySelectorAll('.cvDialog[open] input:not(:disabled)').length");
+      if (!open) { await click(".cvCancel"); await dialogGone(); continue; }
+      await page.evaluate("document.querySelectorAll('.cvDialog[open] input:not(:disabled)').forEach((i) => i.click())");
+      await click(".cvOk");
+      await dialogGone();
+    }
+    const many = await geometry();
+    const atRight = many.arrows.filter((a) => a.from === "planner" && Math.abs(a.start.x - (many.boxes.planner.x + many.boxes.planner.w)) < 0.5);
+    assert.ok(atRight.length >= 12, "arrows at the right anchor of planner: " + atRight.length);
+    checkGeometry(many, "12 arrows");
+    // Three arrows of one anchor pair: a real click at the middle of each path selects only that arrow.
+    const pairs = {};
+    for (const a of atRight) (pairs[a.to] = pairs[a.to] || []).push(a.key);
+    const trio = Object.values(pairs).find((keys) => keys.length >= 3);
+    assert.ok(trio, "a pair with three arrows: " + JSON.stringify(pairs));
+    for (const key of trio.slice(0, 3)) {
+      await clickArrow(key);
+      assert.equal(await selected(), key);
+    }
+
+    // The built-in default pipeline: each arrow path is inside the canvas.
+    await click("button[data-name=default]");
+    await page.waitFor("document.getElementById('tabVisual') && document.getElementById('source')");
+    await click("#tabVisual");
+    await page.waitFor("document.querySelectorAll('.cvNode').length === 6 && !document.getElementById('panelVisual').hidden");
+    checkGeometry(await geometry(), "default pipeline");
     assert.deepEqual(await page.evaluate("window.__errs"), []);
     } catch (e) {
       e.message += "\nCanvas state: " + await dump().catch(() => "(not readable)");
