@@ -152,11 +152,18 @@ test("inspector: pipeline panel, node panel, rename, text round trip, arrow pane
     await page.evaluate(`pipelineInspector.show(${model}, false)`);
     await page.waitFor("document.querySelector('#inspectorHost h2').textContent === 'Arrow'");
 
-    // "Edit interactions" shows only when the canvas has openInteractionDialog.
-    assert.equal(await page.evaluate("!pipelineCanvas.openInteractionDialog && !document.querySelector('#inspectorHost [data-k=\"arrow.edit\"]')"), true);
-    await page.evaluate("pipelineCanvas.openInteractionDialog = () => {}; pipelineInspector.show(window.__model, false)");
-    await page.waitFor("!!document.querySelector('#inspectorHost [data-k=\"arrow.edit\"]')");
-    await page.evaluate("delete pipelineCanvas.openInteractionDialog");
+    // "Edit interactions" shows only when the canvas has openInteractionDialog (T4 adds it). The step works with and without it.
+    const arrowButton = "document.querySelector('#inspectorHost [data-k=\"arrow.edit\"]')";
+    const shownArrow = await page.evaluate("[...document.querySelectorAll('#inspectorHost dd')].slice(0, 3).map((d) => d.textContent)");
+    await page.evaluate("window.__orig = pipelineCanvas.openInteractionDialog; window.__calls = [];"
+      + "pipelineCanvas.openInteractionDialog = (...args) => { window.__calls.push(args); }; pipelineInspector.show(window.__model, false)");
+    await page.waitFor("!!" + arrowButton);
+    await page.evaluate(arrowButton + ".click()");
+    assert.deepEqual(await page.evaluate("window.__calls"), [[shownArrow[0], shownArrow[1]]], "the stub gets the from node and the to node");
+    assert.equal(shownArrow[2].length > 0, true, "the panel shows the selected interaction");
+    await page.evaluate("delete pipelineCanvas.openInteractionDialog; pipelineInspector.show(window.__model, false)");
+    await page.waitFor("document.querySelector('#inspectorHost h2').textContent === 'Arrow' && !" + arrowButton);
+    await page.evaluate("if (window.__orig === undefined) delete pipelineCanvas.openInteractionDialog; else pipelineCanvas.openInteractionDialog = window.__orig");
 
     // A script node with an unknown key, made in the Text tab. 
     await click("#tabText");
