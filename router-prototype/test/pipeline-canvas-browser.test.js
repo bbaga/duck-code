@@ -207,9 +207,11 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
       let a = null, b = null;
       for (let i = 0; i < 50; i++) {
         const a1 = await center(from, false), b1 = await center(to, false);
-        await page.evaluate("new Promise((r) => setTimeout(r, 100))");
+        // A redraw after the last change would remove the dashed arrow: wait until the anchors stay the same elements.
+        const kept = await page.evaluate(`(async () => { const c = document.querySelector('.cvAnchor'); c.keep = true;
+          await new Promise((r) => setTimeout(r, 150)); return c.isConnected; })()`);
         const a2 = await center(from, false), b2 = await center(to, false);
-        if (a1.x === a2.x && a1.y === a2.y && b1.x === b2.x && b1.y === b2.y) { a = a2; b = b2; break; }
+        if (kept && a1.x === a2.x && a1.y === a2.y && b1.x === b2.x && b1.y === b2.y) { a = a2; b = b2; break; }
       }
       assert.ok(a, "the canvas did not stop moving");
       await page.mouse("mouseMoved", a.x, a.y);
@@ -341,7 +343,9 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
     await lacksText(new RegExp("planner -> " + impl));
 
     // The keyboard path: select a node, "c", arrow keys, Enter.
-    await page.evaluate(`document.querySelector('.cvNode[data-node=planner] rect').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }))`);
+    // End the node drag that this press starts: a lasting drag would move the node with the next real mouse move.
+    await page.evaluate(`document.querySelector('.cvNode[data-node=planner] rect').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+      document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, button: 0 }))`);
     await page.press("c");
     assert.equal(await count(".cvNode.target"), 1);
     await page.press("ArrowRight");
