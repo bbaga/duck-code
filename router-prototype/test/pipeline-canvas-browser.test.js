@@ -200,18 +200,29 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
       anchors: [...document.querySelectorAll('.cvAnchor')].map((c) => { const r = c.getBoundingClientRect();
         return c.closest('[data-node]').dataset.node + '/' + c.dataset.anchor + '@' + Math.round(r.left) + ',' + Math.round(r.top); }),
       dialog: !!document.querySelector('.cvDialog[open]') })`);
+    // A redraw after the last change replaces the arrows and drops a press that is under way: wait for a quiet canvas.
+    const settled = async () => {
+      for (let i = 0; i < 50; i++) {
+        const kept = await page.evaluate(`(async () => { const c = document.querySelector('.cvAnchor');
+          await new Promise((r) => setTimeout(r, 200)); return c.isConnected; })()`);
+        if (kept) return;
+      }
+      assert.fail("the canvas kept redrawing");
+    };
     const drag = async (from, to, drop = true) => {
+      await settled();
       // The text check can change the error list above the canvas and move it: measure until the point is still.
       await center(to);
       await center(from);
+      // Both anchors must be clear of the edges of the scrolling canvas: put the middle between them in the middle of the box.
+      await page.evaluate(`(() => { const box = document.querySelector('.cvBox');
+        const a = document.querySelector(${q(from)}).getBoundingClientRect(), b = document.querySelector(${q(to)}).getBoundingClientRect(), v = box.getBoundingClientRect();
+        box.scrollTop += (a.top + b.top) / 2 - (v.top + v.bottom) / 2; box.scrollLeft += (a.left + b.left) / 2 - (v.left + v.right) / 2; })()`);
       let a = null, b = null;
       for (let i = 0; i < 50; i++) {
         const a1 = await center(from, false), b1 = await center(to, false);
-        // A redraw after the last change would remove the dashed arrow: wait until the anchors stay the same elements.
-        const kept = await page.evaluate(`(async () => { const c = document.querySelector('.cvAnchor'); c.keep = true;
-          await new Promise((r) => setTimeout(r, 150)); return c.isConnected; })()`);
         const a2 = await center(from, false), b2 = await center(to, false);
-        if (kept && a1.x === a2.x && a1.y === a2.y && b1.x === b2.x && b1.y === b2.y) { a = a2; b = b2; break; }
+        if (a1.x === a2.x && a1.y === a2.y && b1.x === b2.x && b1.y === b2.y) { a = a2; b = b2; break; }
       }
       assert.ok(a, "the canvas did not stop moving");
       await page.mouse("mouseMoved", a.x, a.y);
@@ -224,6 +235,7 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
     const check = (name) => page.evaluate(`(() => { const i = document.querySelector('.cvDialog input[value=${name}]'); i.click(); })()`);
     // A real click at the middle of the path of an arrow.
     const clickArrow = async (key) => {
+      await settled();
       const at = await page.evaluate(`(() => { const path = document.querySelector('[data-arrow="${key}"] .cvHit');
         path.scrollIntoView({ block: "nearest", inline: "nearest" });
         const pt = path.getPointAtLength(path.getTotalLength() / 2), m = path.getScreenCTM();
@@ -386,6 +398,8 @@ test("visual editor: connect nodes with arrows and choose the interaction type",
       })()`);
       await page.waitFor(`!!document.querySelector('.cvNode[data-node=${type}]')`);
     };
+    // The canvas box is 60vh high: a tall viewport keeps both anchors of the longest drag inside it.
+    await page.setViewport(1024, 1100);
     await dropNode("frontend-implementor");
     await dropNode("frontend-validator");
     // Connect the right anchor of planner to every other node and choose every valid interaction.
