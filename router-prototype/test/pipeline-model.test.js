@@ -210,3 +210,49 @@ test("route GET /api/pipelines/palette", async () => {
   assert.deepEqual(ok.body.nodeKeys.keys, NODE_KEYS);
   assert.equal((await call("POST", "/api/pipelines/palette", {})).status, 405);
 });
+
+// ---- port edges ----
+
+const PORT_TEXT = `name: p
+start: a
+nodes:
+  a: { type: planner }
+  f: { type: repo-fragment, checks: [i] }
+  i: { type: implementor }
+edges:
+  - f.pass -> a: report
+  - f.fail -> a: report
+  - i -> a: report
+`;
+
+test("textToModel reads port edges and the old edge shape", () => {
+  const { model } = textToModel(PORT_TEXT);
+  assert.deepEqual(model.edges, [
+    { from: "f", port: "pass", to: "a", interactions: ["report"], item: 0 },
+    { from: "f", port: "fail", to: "a", interactions: ["report"], item: 1 },
+    { from: "i", to: "a", interactions: ["report"], item: 2 },
+  ]);
+});
+
+test("port edges round trip byte equal, and a new port edge is written as text", () => {
+  assert.equal(modelToText(textToModel(PORT_TEXT).model, PORT_TEXT), PORT_TEXT);
+  const { model } = textToModel(PORT_TEXT);
+  model.edges.push({ from: "f", port: "pass", to: "i", interactions: ["feedback"] });
+  assert.match(modelToText(model, PORT_TEXT), /- "f\.pass -> i: feedback"/);
+});
+
+test("a port on the target side and an unknown port give a LOAD error", () => {
+  for (const [edge, re] of [["a -> f.pass: start", /allowed only on the source side/],
+    ["f.maybe -> a: report", /the port must be one of: pass, fail/]]) {
+    const r = textToModel(PORT_TEXT.replace("f.pass -> a: report", edge));
+    assert.equal(r.model, null);
+    assert.equal(r.errors[0].rule, "LOAD");
+    assert.match(r.errors[0].message, re);
+  }
+});
+
+test("modelToText refuses an unknown port in the model", () => {
+  const { model } = textToModel(PORT_TEXT);
+  model.edges[0].port = "maybe";
+  assert.throws(() => modelToText(model, PORT_TEXT), /port must be one of/);
+});
