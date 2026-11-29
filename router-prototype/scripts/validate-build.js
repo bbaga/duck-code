@@ -30,6 +30,7 @@ const PRODUCTION_SCRIPTS = [
   "plugin-catalog.js",
   "preset-migration.js",
   "pipelines-api.js",
+  "edge-options.js",
   "handoff.js",
   "jsonl.js",
   "repo-source.js",
@@ -42,8 +43,10 @@ const PRODUCTION_SCRIPTS = [
   "web/registry-ui-extra.js",
   "web/registry-line.js",
   "web/pipelines-page.js",
+  "web/pipeline-canvas.js",
+  "web/pipeline-inspector.js",
 ];
-const REQUIRED_WEB_ASSETS = ["web/index.html", "web/pipeline-ui.js", "web/worker-scope.js", "web/markdown-renderer.js", "web/registry-ui.js", "web/registry-ui-extra.js", "web/registry-line.js", "web/pipelines.html", "web/pipelines-page.js", "web/favicon.svg"];
+const REQUIRED_WEB_ASSETS = ["web/index.html", "web/pipeline-ui.js", "web/worker-scope.js", "web/markdown-renderer.js", "web/registry-ui.js", "web/registry-ui-extra.js", "web/registry-line.js", "web/pipelines.html", "web/pipelines-page.js", "web/pipeline-canvas.js", "web/pipeline-inspector.js", "web/favicon.svg"];
 
 function parseJavaScript(source, filename) {
   try {
