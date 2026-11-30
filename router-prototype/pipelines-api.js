@@ -8,6 +8,7 @@ const path = require("node:path");
 const YAML = require("yaml");
 const { parsePipeline } = require("./pipelines");
 const { resolvePipelineDefinition, PipelineError } = require("./resolve-pipeline");
+const { HIDDEN_NODE_TYPES } = require("./node-types");
 const { phaseOfType } = require("./line-graph");
 const { graphRelations } = require("./graph-relations");
 
@@ -155,7 +156,7 @@ function buildListing(catalog, resolve) {
     return { name, description: resolved ? resolved.description : null, layer: entry.layer,
       editable: entry.layer === "managed", problems: errors };
   }).sort(byName);
-  const nodeTypes = Object.entries(catalog.types).map(([name, e]) => ({ name, layer: e.layer })).sort(byName);
+  const nodeTypes = Object.entries(catalog.types).filter(([name]) => !HIDDEN_NODE_TYPES.includes(name)).map(([name, e]) => ({ name, layer: e.layer })).sort(byName);
   const interactions = Object.entries(catalog.interactions).map(([name, e]) => ({ name, layer: e.layer })).sort(byName);
   return { pipelines, nodeTypes, interactions,
     problems: catalog.problems.map((p) => ({ layer: p.layer, path: p.path, errors: p.errors })) };

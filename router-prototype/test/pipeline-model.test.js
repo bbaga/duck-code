@@ -147,7 +147,7 @@ test("a model with a wrong shape throws", () => {
 
 test("palette lists the built-in types and interactions", () => {
   const p = paletteFromCatalog(catalog);
-  const builtInTypes = Object.keys(catalog.types).filter((n) => catalog.types[n].layer === "built-in");
+  const builtInTypes = Object.keys(catalog.types).filter((n) => catalog.types[n].layer === "built-in" && n !== "fragment-parent");
   assert.ok(builtInTypes.length > 0);
   for (const name of builtInTypes) assert.ok(p.nodeTypes.some((t) => t.name === name), name);
   for (const name of Object.keys(catalog.interactions)) assert.ok(p.interactions.some((i) => i.name === name), name);
@@ -255,4 +255,9 @@ test("modelToText refuses an unknown port in the model", () => {
   const { model } = textToModel(PORT_TEXT);
   model.edges[0].port = "maybe";
   assert.throws(() => modelToText(model, PORT_TEXT), /port must be one of/);
+});
+
+test("the internal type fragment-parent is not in the palette", () => {
+  assert.ok(catalog.types["fragment-parent"]);
+  assert.equal(paletteFromCatalog(catalog).nodeTypes.some((t) => t.name === "fragment-parent"), false);
 });
