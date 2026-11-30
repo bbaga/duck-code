@@ -10,6 +10,7 @@ const { introspect } = require("./call-fields");
 const { CHANGESET_LIMIT } = require("./changeset");
 const { pipelineCapabilities } = require("./line-graph");
 const { stageOf, maxRoundsOf } = require("./choreography");
+const { fragmentSummary } = require("./repo-fragments");
 const { scopedGraph } = require("./graph-scope");
 
 function has(obj, key) {
@@ -267,6 +268,31 @@ function gateLines(graph, scope = null) {
   return lines;
 }
 
+// The "Repository fragments" part of the planner prompt. "" when no repository
+// has a fragment or a problem. repoFragments: { <repo>: snapshot }.
+function repoFragmentsSection(graph, repoFragments) {
+  const snapshots = Object.entries(repoFragments || {})
+    .filter(([, s]) => s && ((s.fragments || []).length || (s.problems || []).length));
+  if (!snapshots.length) return "";
+  const out = ["## Repository fragments"];
+  const nodes = (graph && graph.nodes) || {};
+  const types = (graph && graph.types) || {};
+  const slots = Object.entries(nodes)
+    .filter(([, n]) => has(types, n.type) && types[n.type].runner === "fragment").map(([id]) => id);
+  if (slots.length) {
+    for (const id of slots) {
+      out.push(`Node '${id}' runs these fragments on each change set that touches their scope:`);
+    }
+  } else {
+    out.push("Detected, not used (the pipeline has no repo-fragment node):");
+  }
+  for (const [name, snapshot] of snapshots) {
+    out.push(`Repository '${name}' at commit ${String(snapshot.commit || "").slice(0, 12)}:`);
+    out.push(fragmentSummary(snapshot));
+  }
+  return out.join("\n");
+}
+
 function plannerRouterValues({ line, nodeId, port, workerCap, graph }) {
   if (!graph) throw new Error("plannerRouterValues needs the graph of the line");
   const router = routerUrl(port);
@@ -274,10 +300,11 @@ function plannerRouterValues({ line, nodeId, port, workerCap, graph }) {
     line: lineValues(line),
     node: { id: nodeId },
     router: { ...router, workerCap },
-    protocol: protocolSection(graph, nodeId, router.url, line.id),
+    protocol: [protocolSection(graph, nodeId, router.url, line.id), repoFragmentsSection(graph, line.repoFragments)]
+      .filter(Boolean).join("\n\n"),
     pipeline: { has: pipelineCapabilities(graph) },
   };
 }
 
 module.exports = { buildPrompt, buildPromptParts, workerRouterValues, validatorRouterValues, integrationRouterValues,
-  plannerRouterValues, protocolSection, gateLines, chainLines, startedNodes };
+  plannerRouterValues, protocolSection, repoFragmentsSection, gateLines, chainLines, startedNodes };

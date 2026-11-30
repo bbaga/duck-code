@@ -36,7 +36,8 @@ const { planHarnessRun, phaseForWorker, resolveWorkerOverrides,
 const { buildCatalog, defaultReadDir, defaultReadFile } = require("./plugin-catalog");
 const { resolvePipelineDefinition, PipelineError } = require("./resolve-pipeline");
 const { loadBuiltinPipeline, migrateLine, normalizeLine, nodeSettingsFields, builtinPipelineNames, planGraphChange,
-  implementorNodeFor, validatorNodeFor, integrationNodeFor, isLineDirectory, integrationMerged, pipelineCapabilities } = require("./line-graph");
+  implementorNodeFor, validatorNodeFor, integrationNodeFor, isLineDirectory, integrationMerged, pipelineCapabilities, expandFragmentSlots } = require("./line-graph");
+const { detectRepoFragments } = require("./repo-fragments");
 const { checkCall, checkLineValues, requiredFields, introspect } = require("./call-fields");
 const { renderReports, kindOfNode } = require("./report-interaction");
 const { createChainRuntime, pickChainFields, serializeChain, restoreChain, restorePendingHandoffs,
@@ -277,7 +278,7 @@ const { wrapPlannerTurn } = require("./planner-turn");
 
 const lines = new Map();
 const { buildPrompt, buildPromptParts, workerRouterValues, validatorRouterValues, integrationRouterValues,
-  plannerRouterValues, protocolSection } = require("./prompt-builder");
+  plannerRouterValues, protocolSection, repoFragmentsSection } = require("./prompt-builder");
 
 // The planner prompt. A line with a graph builds it from the template of the
 // start node (task B4). A line without a graph is an error.
@@ -301,6 +302,8 @@ function graphChangeNotice(line, from, moves) {
     + "Do not repeat them.");
   out.push("Use only the calls in this list from now on.");
   out.push(protocolSection(graph, graph.start, `http://localhost:${PORT}`, line.id));
+  const fragments = repoFragmentsSection(graph, line.repoFragments);
+  if (fragments) out.push(fragments);
   out.push("Existing workers keep the prompt they were created with.");
   return out.join("\n\n");
 }
@@ -372,7 +375,45 @@ function registerRepo(line, rawName, rawUrl) {
   if (clone.status !== 0) return { status: 500, error: "git clone failed", stderr: clone.stderr };
   const repo = { name, url, path: dest };
   line.repos.set(name, repo);
+  detectFragmentsFor(line, repo);
+  expandLineGraph(line);
   return { repo };
+}
+
+// Detect the fragments of a repository one time and store the snapshot on the
+// line. A repository with a snapshot is never detected again. Never throws:
+// a failure gives the F0 snapshot.
+function detectFragmentsFor(line, repo) {
+  if (!line.repoFragments) line.repoFragments = {};
+  if (line.repoFragments[repo.name]) return line.repoFragments[repo.name];
+  let snapshot;
+  try {
+    const head = spawnSync("git", ["-C", repo.path, "rev-parse", "HEAD"], { encoding: "utf8" });
+    if (head.error) throw head.error;
+    if (head.status !== 0) throw new Error(`git rev-parse HEAD failed: ${String(head.stderr).trim()}`);
+    snapshot = detectRepoFragments({ repoPath: repo.path, commit: head.stdout.trim(), run: (args) => spawnSync("git", args, { encoding: "utf8" }),
+      catalog: catalogInputs(CATALOG), now: () => new Date() });
+  } catch (e) {
+    slog("warn", "repo.fragments-failed", { lineId: line.id, repo: repo.name, error: String(e.message || e) });
+    snapshot = { commit: null, detectedAt: new Date().toISOString(), fragments: [],
+      problems: [{ rule: "F0", file: "", message: `fragment detection failed: ${String(e.message || e)}` }] };
+  }
+  line.repoFragments[repo.name] = snapshot;
+  return snapshot;
+}
+
+// Build the graph of the line again with the fragments expanded below the slots.
+function expandLineGraph(line) {
+  if (!line.graph) return;
+  line.graph = expandFragmentSlots(line.graph, line.repoFragments || {}, catalogInputs(CATALOG));
+}
+
+// The repo item of the API: the frozen snapshot in the shape of the data contract.
+function fragmentsView(line, name) {
+  const s = (line.repoFragments || {})[name];
+  if (!s) return { commit: null, fragments: [], problems: [] };
+  return { commit: s.commit, fragments: s.fragments.map((f) => ({ name: f.name, file: f.file, scope: f.scope, entry: f.entry })),
+    problems: s.problems };
 }
 
 function sanitizeName(name) {
@@ -946,6 +987,7 @@ function saveLine(line) {
         initialBrief: line.initialBrief || null,
         layout: 2,
         graph: line.graph || null,
+        repoFragments: line.repoFragments || {},
         nodeSettings: line.nodeSettings || {},
         plannerQueue: serializePlannerRequests(line.queue),
         pendingHandoffs: line.pendingHandoffs || [],
@@ -2238,6 +2280,9 @@ const routeRequest = (req, res) => {
         return json(res, 500, { error: `could not load pipeline '${pipelineName}': ${e.message}` });
       }
       if (line.deleted) return json(res, 404, { error: "no such line" });
+      // Expand first: the plan then compares the expanded graph of the line with the new one.
+      try { newGraph = expandFragmentSlots(newGraph, line.repoFragments || {}, catalogInputs(CATALOG)); }
+      catch (e) { return json(res, 500, { error: `could not expand repository fragments: ${e.message}` }); }
       const running = [...line.workers.values()].filter((w) => w.status === "running" || w.child).map((w) => w.name);
       if (running.length) {
         return json(res, 409, { code: "INSTANCES_RUNNING", running,
@@ -2411,11 +2456,12 @@ const routeRequest = (req, res) => {
       const line = { id, name, sessionId: null, context: newContextStats(), handoff: null,
         workdir, status: "standby",
         started: false, planApproved: false, workers: new Map(),
-        repos: draft.repos,
+        repos: draft.repos, repoFragments: draft.repoFragments || {},
         graph: JSON.parse(JSON.stringify(graph)), nodeSettings: parsed.nodeSettings,
         inventory: new Map(),
         queue: [], activePlannerRequest: null, activePlannerRun: null, runId: null,
         stopPlannerRun, clients: new Set(), transcript: [] };
+      expandLineGraph(line);
       lines.set(id, line);
       if (!saveLine(line)) {
         lines.delete(id);
@@ -2663,7 +2709,7 @@ const routeRequest = (req, res) => {
     if (!line) return json(res, 404, { error: "no such line" });
     if (req.method === "GET") {
       return json(res, 200, { repos: repoList(line).map((r) => ({
-        name: r.name, url: r.url, path: r.path })) });
+        name: r.name, url: r.url, path: r.path, fragments: fragmentsView(line, r.name) })) });
     }
     readBody(req, res, (err, body) => {
       if (err || !body || (body.name !== undefined && typeof body.name !== "string")
@@ -2675,13 +2721,26 @@ const routeRequest = (req, res) => {
       if (!out.repo) return json(res, out.status, { error: out.error, ...(out.stderr ? { stderr: out.stderr } : {}) });
       if (!saveLine(line)) {
         line.repos.delete(out.repo.name);
+        delete line.repoFragments[out.repo.name];
+        expandLineGraph(line);
         try { fs.rmSync(out.repo.path, { recursive: true, force: true }); } catch {}
         return json(res, 500, { error: "could not save the repository" });
       }
       slog("info", "repo.registered", { lineId: line.id, name: out.repo.name, url: out.repo.url });
-      json(res, 201, { name: out.repo.name, path: out.repo.path });
+      json(res, 201, { name: out.repo.name, path: out.repo.path,
+        fragments: fragmentsView(line, out.repo.name) });
     });
     return;
+  }
+
+  if (req.method === "GET" && parts[0] === "api" && parts[1] === "protocol" && parts[2] === "lines"
+    && parts[4] === "fragments" && parts.length === 5) {
+    const line = lines.get(parts[3]);
+    if (!line) return json(res, 404, { error: "no such line" });
+    const graph = line.graph;
+    const used = !!graph && Object.values(graph.nodes || {}).some((n) =>
+      graph.types && graph.types[n.type] && graph.types[n.type].runner === "fragment");
+    return json(res, 200, { used, repos: line.repoFragments || {}, groups: (graph && graph.fragmentGroups) || [] });
   }
 
   if (parts[0] === "api" && parts[1] === "protocol" && parts[2] === "lines" && parts[4] === "workers"
@@ -2932,6 +2991,14 @@ const routeRequest = (req, res) => {
       const { to, ...body } = rawBody;
       const caller = graph.start;
       const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+      const fragmentRefusal = (id) => json(res, 400, { error: `node '${id}' is part of a repository fragment; use the slot node` });
+      if (typeof to === "string" && has(graph.nodes, to) && graph.nodes[to].fragment) return fragmentRefusal(to);
+      for (const key of ["instance", "source"]) {
+        const w = typeof body[key] === "string" ? line.workers.get(body[key]) : null;
+        if (w && typeof w.node === "string" && has(graph.nodes, w.node) && graph.nodes[w.node].fragment) {
+          return fragmentRefusal(w.node);
+        }
+      }
       let targetId;
       if (interaction.target === "chosen") {
         if (typeof body.instance !== "string" || body.instance.trim() === "") {
@@ -3552,7 +3619,7 @@ function loadLines() {
         initialBrief: meta.initialBrief && typeof meta.initialBrief.full === "string"
           && typeof meta.initialBrief.task === "string" ? meta.initialBrief : null,
         graph: meta.graph, nodeSettings: meta.nodeSettings || {},
-        repos: new Map(migration.repos.map((r) => [r.name, r])),
+        repos: new Map(migration.repos.map((r) => [r.name, r])), repoFragments: meta.repoFragments,
         workdir: path.join(LINES_DIR, entry.name),
         status: ["standby", "idle", "running", "attention", "failed"].includes(meta.status)
           ? meta.status : (started ? "idle" : "standby"),
@@ -3572,7 +3639,16 @@ function loadLines() {
       if (activeRequest && !line.queue.some((request) => request.id === activeRequest.id)) {
         line.queue.unshift(activeRequest);
       }
+      // Old lines: detect once for each repo without a snapshot. Then expand the graph.
+      let detected = false;
+      for (const repo of line.repos.values()) {
+        if (line.repoFragments[repo.name]) continue;
+        detectFragmentsFor(line, repo);
+        detected = true;
+      }
+      expandLineGraph(line);
       lines.set(meta.id, line);
+      if (detected) saveLine(line);
       const hadRunning = (meta.workers || []).some((w) => w.status === "running");
       if (hadRunning) {
         slog("info", "boot.stale-running", { lineId: meta.id,

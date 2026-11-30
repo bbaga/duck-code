@@ -177,7 +177,9 @@ function resolveNodeSettings(line, nodeId, env) {
   const node = graphType(graph, nodeId);
   if (!node) throw new Error(`no such node '${nodeId}'`);
   const runner = nodeRunner(graph, nodeId);
-  if (runner === "script" || runner === "wait") {
+  // A fragment slot runs no agent: like a script node it has only a time limit.
+  // Settings inheritance for the slot comes in a later task.
+  if (runner === "script" || runner === "wait" || runner === "fragment") {
     const own = line.nodeSettings && line.nodeSettings[nodeId] ? line.nodeSettings[nodeId] : {};
     const fromNode = node.settings || {};
     const limit = own.timeLimit || fromNode.timeLimit;
