@@ -335,6 +335,18 @@
   .pgKind.after .pgSwatch { border-top: 3px solid #d9a441; }
   .pgKind.accepted-work .pgSwatch { border-top: 2px dotted #8fa3bd; }
   .pgKind.required .pgSwatch { border-top: 3px dotted #e07a5f; }
+  .fragRowHead { display: block; font-size: .78rem; font-weight: 600; color: #a78bfa; margin-top: 8px; }
+  .inheritTag { font-size: .65rem; color: #8fa3bd; border: 1px solid #333c48; border-radius: 8px; padding: 0 6px; margin-left: 4px; }
+  .pipeGraph { --frag-boundary: #a78bfa; }
+  .pipeGraph .pgFragment rect { fill: none; stroke: var(--frag-boundary); stroke-width: 1.5; stroke-dasharray: 8 5; }
+  .pipeGraph .pgFragment:focus { outline: none; }
+  .pipeGraph .pgFragment:focus-visible rect { stroke-width: 3; }
+  .pipeGraph .pgFragHead { fill: var(--frag-boundary); font-size: 12px; font-weight: 600; }
+  .pipeGraph .pgFragScope { fill: #8fa3bd; font-size: 11px; }
+  .pipeGraph .pgNode.w-running rect { stroke: #3d8bff; }
+  .pipeGraph .pgNode.w-completed rect { stroke: #35c46a; }
+  .pipeGraph .pgNode.w-failed rect { stroke: #ff5f6e; }
+  .pipeGraph .pgNodeState { fill: #d8dee6; font-size: 11px; }
   .pipeGraph .pgArrowHead { fill: #8fa3bd; }
   .pipeGraph .pgEdgeLabel { fill: #d8dee6; font-size: 11px; paint-order: stroke; stroke: #0d1014;
     stroke-width: 4px; stroke-linejoin: round; }
@@ -433,7 +445,7 @@
 <script src="registry-line.js"></script>
 <script>
 window.addEventListener("DOMContentLoaded", () => {
-  const { nodeRowsFromResolved, defaultOptionLabels, layoutGraph, edgeClassName, isWaitNode, nodeRowsFromGraphView, nodeSummaryText, scriptNodeLine, scriptCwdText, loadGraphKinds, buildKindLegend, edgeTextLines, buildNodeSettingsPayload, buildCreateBody, pickerPipelines, buildGraphChangeBody, graphSwitchView, remapComplete,
+  const { nodeRowsFromResolved, defaultOptionLabels, layoutGraph, edgeClassName, isWaitNode, nodeRowsFromGraphView, inheritedTags, fragmentMemberStates, nodeSummaryText, scriptNodeLine, scriptCwdText, loadGraphKinds, buildKindLegend, edgeTextLines, buildNodeSettingsPayload, buildCreateBody, pickerPipelines, buildGraphChangeBody, graphSwitchView, remapComplete,
     pipelineOptionLabel, pipelineErrorsText, EFFORT_LEVELS, parseContextSize, formatTokens, filterInstalled, authBadge, harnessOptionLabel, pluginProblemsSummary, harnessReloadOutcome, previewForIntegration,
     previewSelectionKey, previewSelectionExists, isPassingIntegration, mapPreviewPayload, fetchLinePreview, sanitizePreviewCommand,
     VIBE_HARNESS_ID, authModeOptions, modelOptionsForPhase, harnessHasProviders, providerDetailUrl, providerFromModel, authStatusText,
@@ -788,6 +800,7 @@ window.addEventListener("DOMContentLoaded", () => {
 
   function renderGraph(st) {
     renderChainPanel(st);
+    refreshFragmentState(st);
     const graph = st.graph;
     const top = graph.scrollTop, left = graph.scrollLeft;
     try {
@@ -2100,6 +2113,7 @@ window.addEventListener("DOMContentLoaded", () => {
     renderPipelineGraph(st);
     renderGraph(st);
     st.pipeForm.setDefaults(st.defaultNodeSettings);
+    st.pipeForm.setInherited(st.effectiveNodeSettings);
     if (st.pipeSwitch) st.pipeSwitch.graphChanged();
   }
 
@@ -2159,22 +2173,40 @@ window.addEventListener("DOMContentLoaded", () => {
       labelLayer.appendChild(el("text", { x: edge.labelX, y: edge.labelY, class: "pgEdgeLabel",
         "data-kind": edge.kind, "text-anchor": "middle", "dominant-baseline": "central" }, edge.label));
     }
+    // Fragment boundaries come first, so edges and boxes draw over them (and the tab order follows the drawing).
+    for (const b of layout.boundaries || []) {
+      const g = el("g", { class: "pgFragment", "data-scope": b.scope, role: "group", tabindex: "0",
+        "aria-label": b.header + ", " + b.scopeText });
+      g.appendChild(el("rect", { x: b.x, y: b.y, width: b.width, height: b.height, rx: 12 }));
+      g.appendChild(el("text", { x: b.x + 16, y: b.y + 20, class: "pgFragHead" }, b.header));
+      g.appendChild(el("text", { x: b.x + 16, y: b.y + 36, class: "pgFragScope" }, b.scopeText));
+      svg.appendChild(g);
+    }
     svg.append(edgeLayer);
     const eff = st.effectiveNodeSettings || {};
+    const memberIds = layout.nodes.filter((n) => n.fragment).map((n) => n.id);
+    const live = pipelineUI.fragmentMemberStates([...st.workers.values()], memberIds);
+    st.fragStateSig = JSON.stringify(live);
     for (const n of layout.nodes) {
+      if (n.hasGroups) continue;
       const script = n.runner === "script";
       const wait = isWaitNode(n);
-      const g = el("g", { class: "pgNode" + (script ? " script" : "") + (wait ? " wait" : "") + (n.id === graph.start ? " start" : ""), "data-node": n.id });
+      const state = live[n.id] || {};
+      const g = el("g", { class: "pgNode" + (script ? " script" : "") + (wait ? " wait" : "") + (n.id === graph.start ? " start" : "")
+        + (n.fragment ? " member" : "") + (state.state ? " w-" + state.state : ""), "data-node": n.id });
       g.appendChild(el("rect", { x: n.x, y: n.y, width: n.width, height: n.height, rx: 6 }));
-      g.appendChild(el("text", { x: n.x + 10, y: n.y + 21, class: "pgNodeId" }, (script ? "⚙ " : "") + n.id));
+      g.appendChild(el("text", { x: n.x + 10, y: n.y + 21, class: "pgNodeId" }, (script ? "⚙ " : "") + (n.fragment ? n.fragment.node : n.id)));
       g.appendChild(el("text", { x: n.x + 10, y: n.y + 38, class: "pgNodeType" }, script ? scriptNodeLine(n) : n.type || ""));
-      if (script) {
+      if (n.noFragments) {
+        g.appendChild(el("text", { x: n.x + 10, y: n.y + 55, class: "pgNodeCfg" }, "Repository fragments — none detected"));
+      } else if (script) {
         if (n.required) g.appendChild(el("text", { x: n.x + 10, y: n.y + 55, class: "pgNodeBadge" }, "required"));
       } else if (wait) {
         g.appendChild(el("text", { x: n.x + 10, y: n.y + 55, class: "node-badge-wait" }, "wait"));
       } else {
         g.appendChild(el("text", { x: n.x + 10, y: n.y + 55, class: "pgNodeCfg" }, nodeSummaryText(eff[n.id])));
       }
+      if (state.text) g.appendChild(el("text", { x: n.x + n.width - 10, y: n.y + 21, class: "pgNodeState", "text-anchor": "end" }, state.text));
       svg.appendChild(g);
     }
     // Labels last, so no box or arrow hides them.
@@ -2187,6 +2219,14 @@ window.addEventListener("DOMContentLoaded", () => {
       li.textContent = line;
       st.pipeEdgesList.appendChild(li);
     }
+  }
+
+  // The live state of the fragment member nodes follows the workers: draw the graph again when it changes.
+  function refreshFragmentState(st) {
+    const groups = st.pipeGraph && st.pipeGraph.fragmentGroups;
+    if (!groups || !groups.length || !st.pipeGraphBox) return;
+    const ids = groups.flatMap((g) => g.nodes);
+    if (JSON.stringify(pipelineUI.fragmentMemberStates([...st.workers.values()], ids)) !== st.fragStateSig) renderPipelineGraph(st);
   }
 
   function setLineTab(st, tab) {
@@ -2542,8 +2582,18 @@ window.addEventListener("DOMContentLoaded", () => {
       }
       scriptRows = specs.filter((spec) => spec.runner === "script");
       rows = specs.filter((spec) => spec.runner !== "script");
+      let groupScope = null;
       for (const spec of specs) {
         const { key, title, maxContext } = spec;
+        if (spec.group !== undefined && spec.group !== groupScope) {
+          const head = document.createElement("div");
+          head.className = "phaseRow fragRowHead";
+          head.setAttribute("role", "heading");
+          head.setAttribute("aria-level", "4");
+          head.textContent = spec.groupTitle;
+          el.insertBefore(head, authSummary);
+        }
+        groupScope = spec.group === undefined ? null : spec.group;
         if (spec.runner === "script") { el.insertBefore(buildScriptRow(spec), authSummary); continue; }
         const row = document.createElement("div");
         row.className = "phaseRow nodeRow";
@@ -2665,7 +2715,7 @@ window.addEventListener("DOMContentLoaded", () => {
       for (const { key } of rows) relabelDefaults(key);
     }
     const rowSpec = (r) => ({ key: r.id, title: r.title, maxContext: r.maxContext, runner: r.runner,
-      required: r.required, checkout: r.checkout, scripts: r.scripts });
+      required: r.required, checkout: r.checkout, scripts: r.scripts, group: r.group, groupTitle: r.groupTitle });
     buildRows(rowSpecs.map(rowSpec));
     function syncPhaseRow(key) {
       const state = phaseState[key];
@@ -2926,6 +2976,21 @@ window.addEventListener("DOMContentLoaded", () => {
       applyHarnesses();
     }
 
+    // Small tags that name where a row's values come from ("fragment", "parent", "default").
+    // `effective` maps a node id to its effective settings; a row without "inherited" has no tag.
+    function setInherited(effective) {
+      for (const old of [...el.querySelectorAll(".inheritTag")]) old.remove();
+      for (const { key } of rows) {
+        const name = harnessSelects[key].closest(".phaseRow").querySelector(".phaseName");
+        for (const text of inheritedTags(effective && effective[key])) {
+          const tag = document.createElement("span");
+          tag.className = "inheritTag";
+          tag.textContent = text;
+          name.after(tag);
+        }
+      }
+    }
+
     function read() {
       const values = {};
       for (const { key } of scriptRows) {
@@ -2951,7 +3016,7 @@ window.addEventListener("DOMContentLoaded", () => {
       return { nodeSettings: buildNodeSettingsPayload(values) };
     }
 
-    return { el, set, read, setRows, setDefaults, reset: () => set(null),
+    return { el, set, read, setRows, setDefaults, setInherited, reset: () => set(null),
       open: () => { applyHarnesses(); reloadHarnesses(); },
       dispose: () => harnessListeners.delete(applyHarnesses) };
   }
