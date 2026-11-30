@@ -2023,7 +2023,7 @@ function createIntegration(line, nodeId, fields) {
 
 // Creates a script check worker. It has no prompt and no model. The script
 // list is copied now: a later graph change does not change a running check.
-function createScriptChecker(line, { id, name, nodeId, implWorker, source, repoName, afterChecks }) {
+function createScriptChecker(line, { id, name, nodeId, implWorker, source, repoName, afterChecks, memberFields }) {
   const head = spawnSync("git", ["-C", implWorker.worktreePath, "rev-parse", "HEAD"],
     { encoding: "utf8", timeout: 10000 });
   const checkedCommit = head.status === 0 ? head.stdout.trim() : "";
@@ -2039,6 +2039,9 @@ function createScriptChecker(line, { id, name, nodeId, implWorker, source, repoN
     checkedCommit, checkResults: [], afterChecks, sessionId: null, worktreePath: implWorker.worktreePath,
     branch: implWorker.branch, status: "running", stopRequested: false, runGeneration: 1,
     child: null, transcript: [] };
+  // The member fields go in before the run starts: a script run can end at once, and its result must
+  // reach the run of the fragment.
+  Object.assign(worker, memberFields || {});
   line.workers.set(id, worker);
   saveLine(line);
   slog("info", "script-check.spawned", { lineId: line.id, workerId: id, implementorId: implWorker.id });
@@ -2103,7 +2106,10 @@ function createSourceChecker(line, nodeId, sourceInstance, fields) {
   const repo = resolveRepo(line, implWorker.repo);
   const repoName = repo ? repo.name : implWorker.repo || null;
   const repoUrl = repo ? repo.url : null;
-  if (isScript) return createScriptChecker(line, { id, name, nodeId, implWorker, source, repoName, afterChecks });
+  if (isScript) {
+    return createScriptChecker(line, { id, name, nodeId, implWorker, source, repoName, afterChecks,
+      memberFields: fields.memberFields });
+  }
   let prompt;
   let split = null;
   try {

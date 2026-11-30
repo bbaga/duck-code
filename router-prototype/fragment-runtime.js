@@ -7,6 +7,7 @@
 
 const crypto = require("node:crypto");
 const { applicableFragments } = require("./repo-fragments");
+const { reportForValidation } = require("./handoff");
 
 const RESULT_TAIL = 4000;
 const FRAGMENT_STATUSES = ["running", "pass", "fail"];
@@ -159,9 +160,11 @@ function createFragmentRuntime(deps) {
             `no instance of the checked node for '${node.fragment.node}' exists in this run`);
         }
         // A nested slot node starts a nested run here. The member fields go in before the run can end,
-        // so that its completion reaches this run.
-        out = createSourceChecker(line, nodeId, target, { ...inputs, source: { ...run.validationSource, auto: true },
-          memberFields });
+        // so that its completion reaches this run. The source has no "auto": an entry is not a stage member,
+        // so the chain runtime must route its result as a normal run (the report goes to the starter).
+        // A validator entry needs the report of the work that it checks: the source, or a member of this run.
+        out = createSourceChecker(line, nodeId, target, { ...inputs, source: { ...run.validationSource },
+          report: reportForValidation(null, target.lastRunText), memberFields });
       } else if (workspace === "coordinator") {
         out = startFragmentPlanner(line, run, fragment, nodeId);
       } else if (workspace === "integration") {
