@@ -122,6 +122,18 @@
   .cvSvg .cvAnchor.drop { fill: var(--accent); r: 9; }
   .cvSvg .cvTemp { fill: none; stroke: var(--accent); stroke-width: 2; stroke-dasharray: 6 4; pointer-events: none; }
   .cvSvg .pgNode.target rect { stroke: var(--accent); stroke-width: 3; stroke-dasharray: 5 3; }
+  /* The slot node of the repository fragments: a dashed double border, the "external" badge and the pass and fail handles. */
+  :root { --slot: #7fd1d1; --slot-ink: #0d1014; } /* the page is dark in every theme: one palette */
+  .cvSvg .pgNode.slot rect { stroke: var(--slot); stroke-dasharray: 6 3; }
+  .cvSvg .pgNode.slot rect.cvSlotInner { fill: none; stroke-width: 1; pointer-events: none; }
+  .cvSvg .pgNode.slot.sel rect, .cvSvg .pgNode.slot:focus-visible > rect { stroke: var(--warn); }
+  .cvSvg .pgNode.slot rect.cvBadge { fill: var(--slot); stroke: none; stroke-dasharray: none; }
+  .cvSvg .cvBadgeText { fill: var(--slot-ink); font-size: 10px; font-weight: 700; pointer-events: none; }
+  .cvSvg .cvPortLabel { fill: var(--text); font-size: 10px; pointer-events: none; }
+  .cvSvg .cvPort { stroke: var(--slot); }
+  .cvSvg .cvPort.pass { fill: #35c46a; }
+  .cvSvg .cvPort.fail { fill: #e07a5f; }
+  .cvPalSub { display: block; font-size: .72rem; color: var(--slot); margin-top: 2px; }
   .cvDialog { background: var(--panel); color: inherit; border: 1px solid var(--muted); border-radius: 8px; max-width: min(480px, 92vw); }
   .cvDialog::backdrop { background: rgba(0, 0, 0, .55); }
   .cvChoices { display: grid; gap: 6px; margin: 10px 0; }

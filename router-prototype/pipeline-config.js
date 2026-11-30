@@ -202,6 +202,7 @@ function resolveNodeSettings(line, nodeId, env) {
 function defaultNodeSettingsFor(graph, env) {
   const result = {};
   for (const id of Object.keys((graph && graph.nodes) || {})) {
+    if (nodeRunner(graph, id) === "fragment") continue; // a slot node has no phase and no agent settings
     const base = resolveNodeSettings({ graph, nodeSettings: {} }, id, env);
     const modelByHarness = {};
     for (const h of currentHarnessIds()) {
