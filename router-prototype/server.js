@@ -42,6 +42,7 @@ const { checkCall, checkLineValues, requiredFields, introspect } = require("./ca
 const { renderReports, kindOfNode } = require("./report-interaction");
 const { createChainRuntime, pickChainFields, serializeChain, restoreChain, restorePendingHandoffs,
   chainDashboardFields } = require("./chain-runtime");
+const { starterOf } = require("./starter-routing");
 const { createWaitRuntime, findWorker: findLineWorker, serializeWait, restoreWait } = require("./wait-runtime");
 const { memberStates } = require("./wait-node");
 const { describeFailure } = require("./run-failure");
@@ -1536,6 +1537,9 @@ function workerClosed(line, worker, code, signal, workerRunOutput = new Invocati
     error: worker.lastError ? preview(worker.lastError, 500) : undefined });
   // The failure detail for the planner wake prompts; empty when the run
   // left none (completed or stopped runs).
+  // Planner wakes about this worker go to its starter: a fragment run or instance, else the line planner.
+  const wake = (text) => (worker.startedBy
+    ? tellStarter(line, worker, text, { wake: true }) : enqueue(line, text));
   const failureNote = worker.lastError ? `\n\nFAILURE DETAIL:\n${worker.lastError}` : "";
   if (line.graph && kindOfNode(line.graph, worker.node)) {
     // Reports as interactions: every complete-triggered interaction on an
@@ -1552,17 +1556,17 @@ function workerClosed(line, worker, code, signal, workerRunOutput = new Invocati
         overLimit = true;
         slog("warn", "changeset.blocked", { lineId: line.id, workerId: worker.id,
           reason: cs.reason, total: cs.total, limit: cs.limit });
-        enqueue(line, changesetWakeMessage(cs, worker));
+        wake(changesetWakeMessage(cs, worker));
       } else if (worker.role === "implementor" && cs.oversized) {
         slog("warn", "changeset.oversize", { lineId: line.id, workerId: worker.id,
           total: cs.total, limit: cs.limit });
-        enqueue(line, changesetOversizeMessage(cs, worker));
+        wake(changesetOversizeMessage(cs, worker));
       }
     }
     if (!overLimit) chain.routeCompleted(line, worker, { timedOut });
   } else if (worker.role === "validator" && worker.kind === "integration") {
     if (worker.status === "completed") {
-      enqueue(line, buildUnroutedNotification(worker, null, report));
+      wake(buildUnroutedNotification(worker, null, report));
     } else if (timedOut) {
       enqueue(line, `INTEGRATION TIMEOUT - integration validator '${worker.name}' hit the run time limit. The merged work is on branch ${worker.branch}. Decide how to proceed.` + runOutputNote(report, "integration run output") + failureNote);
     } else {
@@ -1574,7 +1578,7 @@ function workerClosed(line, worker, code, signal, workerRunOutput = new Invocati
     const implId = worker.validates || "unknown";
     const implSession = impl ? (impl.sessionId || "unknown") : "unknown";
     if (worker.status === "completed") {
-      enqueue(line, buildUnroutedNotification(worker, impl, report));
+      wake(buildUnroutedNotification(worker, impl, report));
     } else if (timedOut) {
       enqueue(line, `VALIDATOR TIMEOUT - the validator hit the run time limit and was interrupted. Validators are fresh sessions each time: the implementor work is unchanged, decide how to proceed (usually nothing - validation repeats after the next implementor completion).` + runOutputNote(report, "validation run output") + failureNote);
     } else if (worker.status === "failed") {
@@ -1594,16 +1598,16 @@ function workerClosed(line, worker, code, signal, workerRunOutput = new Invocati
     if (worker.role === "implementor" && !cs.ok) {
       slog("warn", "changeset.blocked", { lineId: line.id, workerId: worker.id,
         reason: cs.reason, total: cs.total, limit: cs.limit });
-      enqueue(line, changesetWakeMessage(cs, worker));
+      wake(changesetWakeMessage(cs, worker));
     } else if (worker.role === "implementor" && cs.oversized) {
       slog("warn", "changeset.oversize", { lineId: line.id, workerId: worker.id,
         total: cs.total, limit: cs.limit });
       // The warning accompanies the report: the planner keeps the full
       // implementor report and its rationale, not the warning alone.
-      enqueue(line, changesetOversizeMessage(cs, worker));
-      enqueue(line, buildUnroutedNotification(worker, null, report));
+      wake(changesetOversizeMessage(cs, worker));
+      wake(buildUnroutedNotification(worker, null, report));
     } else {
-      enqueue(line, buildUnroutedNotification(worker, null, report));
+      wake(buildUnroutedNotification(worker, null, report));
     }
   } else if (timedOut) {
     enqueue(line, `WORKER TIMEOUT - worker hit the run time limit and was interrupted. Its session and its work are intact. Continue the ORIGINAL session with the feedback interaction: POST /api/protocol/lines/${line.id}/interactions/feedback with {"instance":"${worker.id}","instructions":"Finish the work from where the run was interrupted. Then report."}. After it completes, the validation loop runs as usual.` + runOutputNote(report, "implementor run output") + failureNote);
@@ -1616,12 +1620,37 @@ function workerClosed(line, worker, code, signal, workerRunOutput = new Invocati
   chain.drainPendingHandoffs(line);
 }
 
+// The delivery of fragment runs (fragment-runtime.js receive). T5c sets it. Null: the line planner gets the text.
+let fragmentDelivery = null;
+const setFragmentDelivery = (fn) => { fragmentDelivery = fn; };
+
+// Sends `text` about `worker` to its starter. meta: { outcome, final, wake }. A wake is a planner
+// wake text (enqueue); a report is an interaction report request.
+function tellStarter(line, worker, text, meta = {}) {
+  const toPlanner = () => (meta.wake ? enqueue(line, text)
+    : enqueueRequest(line, interactionReportRequest(text)));
+  const starter = starterOf(line, worker);
+  if (starter.kind === "instance") return deliverToInstance(line, starter.instance, text);
+  if (starter.kind === "run") {
+    if (typeof fragmentDelivery !== "function") {
+      slog("warn", "starter.no_fragment_delivery", { lineId: line.id, workerId: worker.id, runId: starter.run.id });
+      return toPlanner();
+    }
+    return fragmentDelivery(line, starter.run, { from: worker, text, outcome: meta.outcome, final: meta.final });
+  }
+  if (starter.orphan) {
+    slog("warn", "starter.orphan", { lineId: line.id, workerId: worker.id, startedBy: worker.startedBy });
+  }
+  return toPlanner();
+}
+
 // The runtime of the wait node (wait-runtime.js) and of handoff, rework and stages (chain-runtime.js).
 const waitRuntime = createWaitRuntime({ saveLine, slog, broadcast, runningCount, workerCap: WORKER_CAP,
-  resolveNodeSettings, createIntegration, tell: (line, text) => enqueueRequest(line, interactionReportRequest(text)) });
+  resolveNodeSettings, createIntegration,
+  tell: (line, text, worker, meta) => tellStarter(line, worker, text, meta) });
 const chain = createChainRuntime({ saveLine, slog, runningCount, workerCap: WORKER_CAP, afterGate,
   createSourceChecker, sourceIdentity, reportForValidation, deliverToInstance, enqueueRequest,
-  interactionReportRequest, wait: waitRuntime, broadcast });
+  interactionReportRequest, wait: waitRuntime, broadcast, tellStarter });
 
 function sendFailure(res, out) {
   const { ok, status, ...body } = out;
@@ -3724,7 +3753,7 @@ if (HTTPS_PORT) {
 }
 }
 
-module.exports = { broadcast, registryIdle, stopRegistryLoopsForTest, compactPlanner, saveLine, loadLines, restoreWorkerTranscript, normalizeWorkerTranscriptEntry, stopPlannerRun, pump, spawnWorker, deliverToInstance, drainPendingHandoffs: (line) => chain.drainPendingHandoffs(line), waitRuntime, dashboardStateForLine, requestHandler, lines,
+module.exports = { tellStarter, setFragmentDelivery, broadcast, registryIdle, stopRegistryLoopsForTest, compactPlanner, saveLine, loadLines, restoreWorkerTranscript, normalizeWorkerTranscriptEntry, stopPlannerRun, pump, spawnWorker, deliverToInstance, drainPendingHandoffs: (line) => chain.drainPendingHandoffs(line), waitRuntime, dashboardStateForLine, requestHandler, lines,
   createServer: () => server,
   setSpawnForTest: (fn) => { spawnProcess = fn; },
   setLifecycleHooksForTest: (hooks) => { lifecycleTestHooks = hooks; },

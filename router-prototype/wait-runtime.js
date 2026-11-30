@@ -8,6 +8,7 @@
 const crypto = require("node:crypto");
 const { routeCompletion } = require("./choreography");
 const { chainFieldNames } = require("./call-fields");
+const { inheritFragmentFields } = require("./starter-routing");
 const { splitInstances } = require("./fields");
 const { recordArrival, isReady, memberStates, batchReportText, missingReportText } = require("./wait-node");
 
@@ -65,7 +66,7 @@ function createWaitRuntime(deps) {
     broadcast(line, "worker_status", { workerId: wait.id, status, verdict: null, outcome, runner: "wait",
       members: memberStates(wait, line.workers) });
     slog("info", "wait.ended", { lineId: line.id, workerId: wait.id, outcome });
-    tell(line, wait.lastRunText);
+    tell(line, wait.lastRunText, wait, { outcome, final: true });
   }
 
   // Sets the timer of the time limit with the rest of the time. A wait node without limit has no timer.
@@ -85,7 +86,8 @@ function createWaitRuntime(deps) {
   function startHandoff(line, wait, toNode) {
     const fail = (error) => {
       slog("warn", "wait.handoff.failed", { lineId: line.id, node: toNode, error });
-      tell(line, `HANDOFF FAILED - ${toNode} could not start for '${wait.name}': ${error}\n\n${wait.lastRunText}`);
+      tell(line, `HANDOFF FAILED - ${toNode} could not start for '${wait.name}': ${error}\n\n${wait.lastRunText}`,
+        wait, { final: true });
     };
     const node = line.graph.nodes[toNode];
     if (line.graph.types[node.type].workspace !== "integration") {
@@ -107,7 +109,11 @@ function createWaitRuntime(deps) {
     } catch (error) {
       out = { ok: false, error: error.message };
     }
-    if (!out.ok) fail(`${out.code ? `${out.code}: ` : ""}${out.error}`);
+    if (!out.ok) return fail(`${out.code ? `${out.code}: ` : ""}${out.error}`);
+    if (wait.startedBy) {
+      inheritFragmentFields(wait, out.worker);
+      saveLine(line);
+    }
   }
 
   // A queued handoff of a wait worker is live while the worker is completed.
@@ -135,7 +141,9 @@ function createWaitRuntime(deps) {
     const { actions } = routeCompletion({ graph: line.graph, worker: wait, outcome: "pass" });
     const handoff = actions.find((a) => a.kind === "handoff");
     if (handoff) return startHandoff(line, wait, handoff.to);
-    if (actions.some((a) => a.kind === "report")) tell(line, wait.lastRunText);
+    if (actions.some((a) => a.kind === "report")) {
+      tell(line, wait.lastRunText, wait, { outcome: "pass", final: true });
+    }
   }
 
   const checkAll = (line) => runningWaits(line).forEach((wait) => checkReady(line, wait));
@@ -195,6 +203,7 @@ function createWaitRuntime(deps) {
         member.pendingArrival = null;
       }
     }
+    inheritFragmentFields(members[0], wait);
     line.workers.set(wait.id, wait);
     if (!saveLine(line)) {
       line.workers.delete(wait.id);
