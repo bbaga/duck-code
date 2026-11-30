@@ -170,3 +170,19 @@ test("a worker with startedBy and no fragment delivery sends the wake to the pla
   const texts = runWorker(item, worker, 0);
   assert.ok(texts.some((t) => t.startsWith("CHANGESET BLOCKED")));
 });
+
+test("a fragment delivery that refuses the message sends the wake to the planner", () => {
+  const item = line(null);
+  const wt = worktree("starter-refused", 10);
+  fs.writeFileSync(path.join(wt.wt, "notes.txt"), "work in progress\n");
+  item.workers.set("run-3", { id: "run-3", runner: "fragment", name: "run", status: "running" });
+  const worker = implementor(item, wt, "unknown-node");
+  worker.startedBy = "run-3";
+  server.setFragmentDelivery(() => false);
+  try {
+    const texts = runWorker(item, worker, 0);
+    assert.ok(texts.some((t) => t.startsWith("CHANGESET BLOCKED")), "the line planner gets the wake");
+  } finally {
+    server.setFragmentDelivery(null);
+  }
+});

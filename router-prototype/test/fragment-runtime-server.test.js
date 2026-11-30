@@ -38,13 +38,15 @@ edges:
   - repo-checks.pass -> planner: report
   - repo-checks.fail -> planner: report
 `;
+// A fake agent that must stay alive ends when its parent (the router) ends.
+const HOLD = 'while kill -0 "$PPID" 2>/dev/null; do sleep 1; done; exit 0';
 const FAKE_CLAUDE = `#!/bin/sh
 case "$1" in --version|--help|-h|login|auth|--list-models) echo "fake 1.0"; exit 0;; esac
 for arg in "$@"; do
-  case "$arg" in *"ROLE: PLANNER"*) exec sleep 60;; esac
+  case "$arg" in *"ROLE: PLANNER"*) ${HOLD};; esac
 done
 verdict=$(cat "$FAKE_VERDICT_FILE" 2>/dev/null || echo PASS)
-if [ "$verdict" = "HOLD" ]; then exec sleep 60; fi
+if [ "$verdict" = "HOLD" ]; then ${HOLD}; fi
 text="Fake work done.\\n\\nVERDICT: $verdict"
 printf '{"type":"system","subtype":"init","session_id":"fake-%s"}\\n' "$$"
 printf '{"type":"assistant","session_id":"fake-%s","message":{"id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"%s"}]}}\\n' "$$" "$text"
@@ -144,7 +146,7 @@ test.before(async () => {
   fs.writeFileSync(path.join(home, "pipelines", "fragtest.yaml"), PIPELINE);
   fs.writeFileSync(path.join(bin, "claude"), FAKE_CLAUDE, { mode: 0o755 });
   for (const agent of ["vibe", "codex", "pi"]) {
-    fs.writeFileSync(path.join(bin, agent), "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(bin, agent), `#!/bin/sh\n${HOLD}\n`, { mode: 0o755 });
   }
   src = path.join(root, "src");
   fs.mkdirSync(path.join(src, "svc", ".duck"), { recursive: true });

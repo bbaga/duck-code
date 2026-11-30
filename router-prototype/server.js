@@ -1650,7 +1650,10 @@ function tellStarter(line, worker, text, meta = {}) {
     }
     // A delivery that returns false did not take the message: the line planner gets it.
     const taken = fragmentDelivery(line, starter.run, { from: worker, text, outcome: meta.outcome, final: meta.final });
-    return taken === false ? toPlanner() : taken;
+    if (taken !== false) return taken;
+    slog("warn", "starter.fragment_delivery_refused", { lineId: line.id, workerId: worker.id, runId: starter.run.id,
+      message: `line ${line.id}: run worker ${starter.run.id} did not take the message of worker ${worker.id}; the line planner gets it` });
+    return toPlanner();
   }
   if (starter.orphan) {
     slog("warn", "starter.orphan", { lineId: line.id, workerId: worker.id, startedBy: worker.startedBy });
