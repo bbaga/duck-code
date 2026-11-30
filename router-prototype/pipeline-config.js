@@ -152,6 +152,10 @@ const SCRIPT_NODE_TIME_LIMIT = 1800;
 function validateNodeSettingsForNode(graph, nodeId, settings) {
   if (!graphType(graph, nodeId)) return `no such node '${nodeId}'`;
   const runner = nodeRunner(graph, nodeId);
+  // A slot node holds the parent settings of its fragments (rule R19), maxContext included.
+  if (runner === "fragment") {
+    return validateNodeSettings(`nodeSettings.${nodeId}`, settings || {}, { strict: true, maxContext: true });
+  }
   if (runner === "script" || runner === "wait") {
     const other = Object.keys(settings || {}).find((k) => k !== "timeLimit");
     if (other !== undefined) {
@@ -166,48 +170,134 @@ function validateNodeSettingsForNode(graph, nodeId, settings) {
   });
 }
 
-// Run settings of one node, most specific wins: code defaults for the phase
-// of the node type, env vars of that phase, the pipeline file node settings,
-// then line.nodeSettings[nodeId].
+const INHERITED_KEYS = ["harness", "model", "effort", "maxContext", "timeLimit"];
+
+// The agent setting keys a node sets itself. A pipeline node keeps them in
+// node.settings. A node of a repository fragment keeps them on the node.
+function ownKeysOf(node) {
+  const out = {};
+  for (const source of [node && node.settings, node && node.fragment ? node : null]) {
+    for (const key of INHERITED_KEYS) if (source && source[key]) out[key] = source[key];
+  }
+  return out;
+}
+
+function lineKeysOf(line, nodeId) {
+  const entry = line && line.nodeSettings && Object.prototype.hasOwnProperty.call(line.nodeSettings, nodeId)
+    ? line.nodeSettings[nodeId] : null;
+  const out = {};
+  for (const key of INHERITED_KEYS) if (entry && entry[key]) out[key] = entry[key];
+  return out;
+}
+
+// The layers of a slot node, from the most specific: the Line tab entry of the
+// slot, the keys of the slot node, then the layers of the slot that runs it.
+function slotLayers(line, slotId) {
+  const layers = [];
+  const seen = new Set();
+  let id = slotId;
+  while (id && !seen.has(id)) {
+    seen.add(id);
+    const node = graphType(line.graph, id);
+    if (!node) break;
+    layers.push({ source: "parent", values: lineKeysOf(line, id) }, { source: "parent", values: ownKeysOf(node) });
+    id = node.fragment ? node.fragment.slot : null;
+  }
+  return layers;
+}
+
+// Fold layers, most specific first: the first layer that sets a key wins.
+// A model from a layer below the layer of the harness is ignored: a model id
+// belongs to one harness. A plain pipeline node (ordered: false) keeps its
+// older rule: any layer gives the model. Returns { values, sources }.
+function foldLayers(layers, ordered = true) {
+  const values = {};
+  const sources = {};
+  const harnessAt = layers.findIndex((l) => l.values.harness);
+  for (const key of INHERITED_KEYS) {
+    const last = ordered && key === "model" && harnessAt >= 0 ? harnessAt : layers.length - 1;
+    const layer = layers.slice(0, last + 1).find((l) => l.values[key]);
+    if (layer) { values[key] = layer.values[key]; sources[key] = layer.source; }
+  }
+  return { values, sources };
+}
+
+// The settings a slot sets itself or gets from the slots above it. They hold
+// no code default and no env default.
+function slotExplicitSettings(line, slotId) {
+  return foldLayers(slotLayers(line, slotId)).values;
+}
+
+// Run settings of one node and where each key came from. Most specific wins.
+// A node without the key fragment: code defaults for the phase of the node
+// type, env vars of that phase, the pipeline file node settings, then
+// line.nodeSettings[nodeId]. A node of a repository fragment: line.nodeSettings
+// (line), the keys of the node (fragment), the settings of its slots (parent),
+// then the defaults (default). inherited has the source of each key that does
+// not come from the line; it is {} for a node without the key fragment.
 // The env model applies only to the env harness (see mergePhase).
 // maxContext is set only for a node type with session: resume.
-function resolveNodeSettings(line, nodeId, env) {
+function resolveNodeSettingsWithSources(line, nodeId, env) {
   const e = env || process.env;
   const graph = line && line.graph;
   const node = graphType(graph, nodeId);
   if (!node) throw new Error(`no such node '${nodeId}'`);
   const runner = nodeRunner(graph, nodeId);
-  // A fragment slot runs no agent: like a script node it has only a time limit.
-  // Settings inheritance for the slot comes in a later task.
+  const member = !!node.fragment;
+  const layers = [{ source: "line", values: lineKeysOf(line, nodeId) }, { source: "fragment", values: ownKeysOf(node) }];
+  if (member) layers.push(...slotLayers(line, node.fragment.slot));
+  const folded = foldLayers(layers, member || runner === "fragment");
+  const done = (settings) => {
+    const inherited = {};
+    if (member) {
+      for (const key of INHERITED_KEYS) {
+        if (key in settings && folded.sources[key] !== "line") inherited[key] = folded.sources[key] || "default";
+      }
+    }
+    return { settings, inherited };
+  };
   if (runner === "script" || runner === "wait" || runner === "fragment") {
-    const own = line.nodeSettings && line.nodeSettings[nodeId] ? line.nodeSettings[nodeId] : {};
-    const fromNode = node.settings || {};
-    const limit = own.timeLimit || fromNode.timeLimit;
+    const limit = folded.values.timeLimit;
     // A wait node can wait for many hours: it has no default time limit.
-    if (runner === "wait") return { runner, timeLimit: limit || null };
-    return { runner, timeLimit: limit || SCRIPT_NODE_TIME_LIMIT };
+    if (runner === "wait") return done({ runner, timeLimit: limit || null });
+    const settings = { runner, timeLimit: limit || SCRIPT_NODE_TIME_LIMIT };
+    if (runner === "fragment") {
+      for (const key of ["harness", "model", "effort", "maxContext"]) {
+        if (key in folded.values) settings[key] = folded.values[key];
+      }
+    }
+    return done(settings);
   }
   const phase = phaseOfType(graph, node.type);
   if (!phase) throw new Error(`node '${nodeId}' has a type without a phase`);
-  const own = line.nodeSettings && line.nodeSettings[nodeId] ? line.nodeSettings[nodeId] : {};
-  const merged = { ...(node.settings || {}), ...own };
   const resumes = nodeResumes(graph, nodeId);
-  const result = mergePhase(phase, e, merged, resumes);
+  const result = mergePhase(phase, e, folded.values, resumes);
   if (!resumes) delete result.maxContext;
-  return result;
+  return done(result);
+}
+
+// Run settings of one node (see resolveNodeSettingsWithSources).
+function resolveNodeSettings(line, nodeId, env) {
+  return resolveNodeSettingsWithSources(line, nodeId, env).settings;
 }
 
 // The settings each node gets when the user leaves a field empty: code
 // defaults, env vars and pipeline file node settings, without line.nodeSettings.
 // modelByHarness[h] is the model the node gets when the user picks harness h
 // and leaves the model empty.
-function defaultNodeSettingsFor(graph, env) {
+// A node of a repository fragment also gets the lineNodeSettings of its slots,
+// but not its own entry.
+function defaultNodeSettingsFor(graph, env, lineNodeSettings = {}) {
   const result = {};
   for (const id of Object.keys((graph && graph.nodes) || {})) {
-    const base = resolveNodeSettings({ graph, nodeSettings: {} }, id, env);
+    if (nodeRunner(graph, id) === "fragment") continue; // a slot node has no phase and no agent settings
+    // Only a fragment node reads the entries of its slots.
+    const parents = graph.nodes[id].fragment ? { ...lineNodeSettings } : {};
+    delete parents[id];
+    const base = resolveNodeSettings({ graph, nodeSettings: parents }, id, env);
     const modelByHarness = {};
     for (const h of currentHarnessIds()) {
-      modelByHarness[h] = resolveNodeSettings({ graph, nodeSettings: { [id]: { harness: h } } }, id, env).model;
+      modelByHarness[h] = resolveNodeSettings({ graph, nodeSettings: { ...parents, [id]: { harness: h } } }, id, env).model;
     }
     result[id] = { ...base, modelByHarness };
   }
@@ -553,6 +643,8 @@ module.exports = {
   defaultModelFor,
   fallbackPhaseSettings,
   resolveNodeSettings,
+  resolveNodeSettingsWithSources,
+  slotExplicitSettings,
   defaultNodeSettingsFor,
   validateNodeSettingsForNode,
   HARNESS_PROBES,

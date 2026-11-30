@@ -231,12 +231,15 @@ function expandFragmentSlots(graph, repoFragments, catalog) {
 // The node fields of an API response: graph, stored node settings and the
 // effective settings per node.
 function nodeSettingsFields(line, env) {
-  const { resolveNodeSettings, defaultNodeSettingsFor } = require("./pipeline-config");
+  const { resolveNodeSettingsWithSources, defaultNodeSettingsFor } = require("./pipeline-config");
   if (!line.graph) return {};
   const effective = {};
-  for (const id of Object.keys(line.graph.nodes)) effective[id] = resolveNodeSettings(line, id, env);
+  for (const id of Object.keys(line.graph.nodes)) {
+    const { settings, inherited } = resolveNodeSettingsWithSources(line, id, env);
+    effective[id] = line.graph.nodes[id].fragment ? { ...settings, inherited } : settings;
+  }
   return { graph: graphView(line.graph), nodeSettings: line.nodeSettings || {},
-    effectiveNodeSettings: effective, defaultNodeSettings: defaultNodeSettingsFor(line.graph, env) };
+    effectiveNodeSettings: effective, defaultNodeSettings: defaultNodeSettingsFor(line.graph, env, line.nodeSettings || {}) };
 }
 
 // Names of the built-in pipeline files.
