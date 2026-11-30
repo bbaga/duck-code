@@ -5,6 +5,8 @@
 // repository is registered by name; every implementor and validator works
 // on exactly one of them. Only the integration validator spans repositories.
 
+const { scopedGraph } = require("./graph-scope");
+
 const REPO_NAME = /^[a-z0-9-]{1,64}$/;
 
 function sanitizeRepoName(name) {
@@ -95,7 +97,8 @@ function checkState(run) {
 }
 
 // The script nodes with required true that check the node of an implementor.
-function requiredChecksOf(graph, impl) {
+function requiredChecksOf(fullGraph, impl, scope = null) {
+  const graph = scopedGraph(fullGraph, scope);
   if (!graph || !graph.nodes || typeof impl.node !== "string") return [];
   return Object.entries(graph.nodes)
     .filter(([id, n]) => graph.types && graph.types[n.type] && graph.types[n.type].runner === "script"

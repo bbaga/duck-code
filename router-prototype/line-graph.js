@@ -6,6 +6,9 @@
 const path = require("node:path");
 const { resolvePipelineDefinition } = require("./resolve-pipeline");
 const { graphRelations } = require("./graph-relations");
+const { scopedGraph, scopeOfNode } = require("./graph-scope");
+const crypto = require("node:crypto");
+const { ID_RE } = require("./pipelines");
 
 const PHASE_TYPES = {
   planner: "planner",
@@ -48,7 +51,8 @@ function nodeForWorker(resolved, w) {
 }
 
 // Copy the old per-phase overrides to every node whose type maps to the phase.
-function nodeSettingsFromPipeline(graph, pipeline) {
+function nodeSettingsFromPipeline(fullGraph, pipeline, scope = null) {
+  const graph = scopedGraph(fullGraph, scope);
   const out = {};
   const old = pipeline && typeof pipeline === "object" ? pipeline : {};
   for (const [phase, settings] of Object.entries(old)) {
@@ -62,7 +66,8 @@ function nodeSettingsFromPipeline(graph, pipeline) {
 
 // What a pipeline offers. Pure. wait: a node has a type with runner wait.
 // chains: an edge starts the next checkers, sends a report back, or arrives at a wait node.
-function pipelineCapabilities(graph) {
+function pipelineCapabilities(fullGraph, scope = null) {
+  const graph = scopedGraph(fullGraph, scope);
   const nodes = (graph && graph.nodes) || {};
   const types = (graph && graph.types) || {};
   const workspaces = Object.values(nodes).map((n) => (has(types, n.type) ? types[n.type].workspace : undefined));
@@ -99,6 +104,7 @@ function graphView(graph) {
       checks: [...(node.checks || [])], after: [...(node.after || [])],
       workspace: type ? type.workspace : null, requires: [...((type && type.requires) || [])],
     };
+    if (node.fragment) nodes[id].fragment = JSON.parse(JSON.stringify(node.fragment));
     if (runner === "script") {
       nodes[id].scripts = JSON.parse(JSON.stringify(node.scripts || []));
       nodes[id].failFast = node.failFast !== false;
@@ -116,7 +122,110 @@ function graphView(graph) {
     return { ...JSON.parse(JSON.stringify(edge)), kinds };
   });
   const { relations, columns, rows } = graphRelations(graph);
-  return { name: graph.name, start: graph.start, nodes, edges, freshNodes, relations, columns, rows };
+  const fragmentGroups = JSON.parse(JSON.stringify(graph.fragmentGroups || []));
+  return { name: graph.name, start: graph.start, nodes, edges, freshNodes, relations, columns, rows, fragmentGroups };
+}
+
+// Limits and names of the fragment expansion.
+const MAX_FRAGMENT_DEPTH = 3;
+const FRAGMENT_PARENT = "parent";
+const scopePart = (text) => String(text).replace(/[^A-Za-z0-9-]/g, "-");
+const copyOf = (value) => JSON.parse(JSON.stringify(value));
+
+function scopeOf(graph, nodeId) {
+  const node = graph && graph.nodes && has(graph.nodes, nodeId) ? graph.nodes[nodeId] : null;
+  return node ? scopeOfNode(node) : null;
+}
+
+// The id prefix of the nodes of one scope. A long scope id becomes a short hash form.
+function idPrefix(slotId, scopeId, nodeIds) {
+  const longest = Math.max(0, ...nodeIds.map((id) => id.length));
+  if (scopeId.length + 2 + longest <= 64) return scopeId;
+  const hash = crypto.createHash("sha1").update(scopeId).digest("hex").slice(0, 8);
+  return `${scopePart(slotId)}--f${hash}`;
+}
+
+// Build the graph of a line with the fragments of its repositories expanded
+// below each slot node (a node with a type with runner "fragment"). Pure:
+// the arguments stay as they are. The old expansion goes first, so a second
+// run gives the same graph. repoFragments: { <repo>: snapshot }.
+// catalog: { types, interactions }. A fragment whose ids are not valid, or
+// whose ids exist already, is skipped.
+function expandFragmentSlots(graph, repoFragments, catalog) {
+  const out = copyOf(graph);
+  for (const [id, node] of Object.entries(out.nodes || {})) if (node.fragment) delete out.nodes[id];
+  out.edges = (out.edges || []).filter((e) => e.fragmentScope === undefined);
+  delete out.fragmentGroups;
+  const cat = catalog || {};
+  const typeOf = (name) => (has(out.types, name) ? out.types[name] : has(cat.types, name) ? cat.types[name] : undefined);
+  const isSlot = (node) => !!typeOf(node.type) && typeOf(node.type).runner === "fragment";
+  if (!Object.values(out.nodes || {}).some(isSlot)) return out;
+
+  const groups = [];
+  out.types = out.types || {};
+  out.interactions = out.interactions || {};
+
+  const expandOne = (slotId, slotNode, repo, fragment, depth, parentScope, ancestors) => {
+    const scopeId = [slotId, repo, fragment.name].map(scopePart).join("--");
+    const ids = Object.keys(fragment.nodes);
+    const prefix = idPrefix(slotId, scopeId, ids);
+    const newId = (id) => `${prefix}--${id}`;
+    if (ids.some((id) => !ID_RE.test(newId(id)) || has(out.nodes, newId(id)))) return;
+    const checksOfSlot = slotNode.checks || [];
+    const entry = new Set(fragment.entry);
+    const expanded = [];
+    let planner = null;
+    for (const [id, source] of Object.entries(fragment.nodes)) {
+      const node = copyOf(source);
+      const checks = [];
+      for (const c of source.checks || []) {
+        for (const x of c === FRAGMENT_PARENT ? checksOfSlot : [newId(c)]) if (!checks.includes(x)) checks.push(x);
+      }
+      if (source.checks) node.checks = checks;
+      if (source.after) node.after = source.after.map(newId);
+      if (node.scripts && fragment.scope !== "") {
+        node.scripts = node.scripts.map((s) => (s.cwd === undefined ? { ...s, cwd: fragment.scope.replace(/\/$/, "") } : s));
+      }
+      node.fragment = { scope: scopeId, slot: slotId, repo, name: fragment.name, node: id, depth, entry: entry.has(id) };
+      out.nodes[newId(id)] = node;
+      expanded.push(newId(id));
+      const type = typeOf(source.type);
+      if (type && !has(out.types, source.type)) out.types[source.type] = copyOf(type);
+      if (phaseOfType({ types: { ...cat.types, ...out.types } }, source.type) === "planner") planner = newId(id);
+    }
+    for (const edge of fragment.edges) {
+      const copy = copyOf(edge);
+      copy.from = newId(edge.from);
+      copy.to = edge.to === FRAGMENT_PARENT ? slotId : newId(edge.to);
+      copy.fragmentScope = scopeId;
+      out.edges.push(copy);
+      for (const name of edge.interactions || []) {
+        if (!has(out.interactions, name) && has(cat.interactions, name)) out.interactions[name] = copyOf(cat.interactions[name]);
+      }
+    }
+    groups.push({ scope: scopeId, slot: slotId, repo, name: fragment.name, file: fragment.file, scopePath: fragment.scope,
+      depth, parentScope, nodes: expanded, entry: fragment.entry.map(newId), planner });
+    // A slot inside the fragment is a nested slot. It never expands the fragments of its ancestors.
+    for (const id of ids) {
+      if (isSlot(out.nodes[newId(id)])) {
+        expandSlot(newId(id), out.nodes[newId(id)], depth + 1, scopeId, [...ancestors, `${repo}\n${fragment.name}`]);
+      }
+    }
+  };
+
+  const expandSlot = (slotId, slotNode, depth, parentScope, ancestors) => {
+    if (depth > MAX_FRAGMENT_DEPTH) return;
+    for (const [repo, snapshot] of Object.entries(repoFragments || {})) {
+      for (const fragment of (snapshot && snapshot.fragments) || []) {
+        if (ancestors.includes(`${repo}\n${fragment.name}`)) continue;
+        expandOne(slotId, slotNode, repo, fragment, depth, parentScope, ancestors);
+      }
+    }
+  };
+
+  for (const [id, node] of Object.entries(out.nodes)) if (isSlot(node)) expandSlot(id, node, 1, null, []);
+  if (groups.length) out.fragmentGroups = groups;
+  return out;
 }
 
 // The node fields of an API response: graph, stored node settings and the
@@ -138,21 +247,24 @@ function builtinPipelineNames(fs, root) {
 
 // The node an implementor of this persona runs on: backend-impl or
 // frontend-impl, if the graph has that node with an implementor type.
-function implementorNodeFor(graph, persona) {
+function implementorNodeFor(fullGraph, persona, scope = null) {
+  const graph = scopedGraph(fullGraph, scope);
   const id = persona === "frontend" ? "frontend-impl" : "backend-impl";
   const node = graph && graph.nodes && has(graph.nodes, id) ? graph.nodes[id] : null;
   return node && phaseOfType(graph, node.type) === "implementor" ? id : null;
 }
 
 // The validator node that checks the given implementor node.
-function validatorNodeFor(graph, implementorNode) {
+function validatorNodeFor(fullGraph, implementorNode, scope = null) {
+  const graph = scopedGraph(fullGraph, scope);
   const nodes = (graph && graph.nodes) || {};
   return Object.keys(nodes).find((id) => phaseOfType(graph, nodes[id].type) === "validator"
     && Array.isArray(nodes[id].checks) && nodes[id].checks.includes(implementorNode)) || null;
 }
 
 // The node whose type has the integration phase (root type integration-validator).
-function integrationNodeFor(graph) {
+function integrationNodeFor(fullGraph, scope = null) {
+  const graph = scopedGraph(fullGraph, scope);
   const nodes = (graph && graph.nodes) || {};
   return Object.keys(nodes).find((id) => phaseOfType(graph, nodes[id].type) === "integration") || null;
 }
@@ -466,5 +578,5 @@ function integrationMerged(worker) {
 
 module.exports = {
   integrationMerged, RESERVED_LINES_SUBDIRS, isLineDirectory, PHASE_TYPES, phaseOfType, migrateLine, normalizeLine, nodeSettingsFromPipeline,
-  graphView, pipelineCapabilities, nodeSettingsFields, builtinPipelineNames, planGraphChange,
+  graphView, expandFragmentSlots, scopeOf, pipelineCapabilities, nodeSettingsFields, builtinPipelineNames, planGraphChange,
   implementorNodeFor, validatorNodeFor, integrationNodeFor, loadBuiltinPipeline };
