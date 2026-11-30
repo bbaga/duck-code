@@ -43,6 +43,8 @@ nodes:
 edges:
   - impl -> val: handoff
   - val -> impl: rework
+  - impl -> vib: handoff
+  - vib -> parent: report
   - val -> parent: report
   - ci -> parent: report
   - sub -> parent: report
@@ -114,11 +116,12 @@ test("a key of the top slot reaches a nested member; a key of the nested slot wi
   const work = ids(line, NESTED_SCOPE, "work");
   assert.ok(work);
   assert.deepEqual(slotExplicitSettings(line, "slot"), { harness: "claude", model: "top-m", effort: "low" });
-  // sub sets model sub-m but no harness: the harness of the top slot is above the model of sub
-  assert.deepEqual(slotExplicitSettings(line, nestedSlot), { harness: "claude", effort: "low" });
+  // sub sets model sub-m: it is above the harness of the top slot, so it stays
+  assert.deepEqual(slotExplicitSettings(line, nestedSlot), { harness: "claude", model: "sub-m", effort: "low" });
   const r = R(line, work);
   assert.equal(r.settings.effort, "low");
   assert.equal(r.settings.harness, "claude");
+  assert.equal(r.settings.model, "sub-m");
   assert.equal(r.inherited.effort, "parent");
   // the nested slot sets a harness itself: its model wins over the top slot
   const line2 = lineWith({ settings: { model: "top-m" } }, {});
@@ -177,7 +180,6 @@ test("script and wait members inherit only the time limit; the slot default is n
   assert.deepEqual(R(line, id).settings, { runner: "wait", timeLimit: 600 });
   line.graph.nodes[id].timeLimit = 30;
   assert.deepEqual(R(line, id).settings, { runner: "wait", timeLimit: 30 });
-  assert.equal(R(lineWith(), id).settings.timeLimit === null || true, true);
 });
 
 test("a slot node gives its runner, its time limit and its explicit settings", () => {
@@ -226,6 +228,7 @@ test("each built-in pipeline gives the same settings as before", () => {
       const resolved = Object.fromEntries(Object.keys(graph.nodes).map((id) => [id, resolveNodeSettings(line, id, env)]));
       return { resolved, effective: fields.effectiveNodeSettings, defaults: defaultNodeSettingsFor(graph, env) };
     });
-    assert.deepEqual(got, expected[name], name);
+    // The fixture is JSON: it has no undefined values.
+    assert.deepEqual(JSON.parse(JSON.stringify(got)), expected[name], name);
   }
 });
