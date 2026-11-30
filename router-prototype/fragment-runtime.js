@@ -47,6 +47,8 @@ function restoreFragmentRun(saved, lineId) {
     kind: "fragment", validates: typeof saved.validates === "string" ? saved.validates : null,
     validationSource: isObject(saved.validationSource) ? saved.validationSource : null,
     sourceHead: typeof saved.sourceHead === "string" ? saved.sourceHead : null,
+    branch: isObject(saved.validationSource) && typeof saved.validationSource.branch === "string"
+      ? saved.validationSource.branch : "",
     superseded: saved.superseded === true, fragments,
     pendingMembers: (Array.isArray(saved.pendingMembers) ? saved.pendingMembers : [])
       .filter((p) => isObject(p) && typeof p.fragment === "string" && typeof p.nodeId === "string")
@@ -58,12 +60,21 @@ function restoreFragmentRun(saved, lineId) {
     stopRequested: false, child: null, transcript: [] };
 }
 
+// What the dashboard shows of a run: each fragment without the full text of its results.
+function fragmentRunView(run) {
+  return Object.values(run.fragments || {}).map((f) => ({ name: f.name, file: f.file, scopePath: f.scopePath,
+    status: f.status, members: f.members, reason: f.reason,
+    results: f.results.map(({ entry, from, outcome, final }) => ({ entry, from, outcome, final })) }));
+}
+
 function createFragmentRuntime(deps) {
   const { saveLine, slog, broadcast, runningCount, workerCap, gitHead, createOwnWorktree, createSourceChecker,
     createIntegration, startFragmentPlanner, stopWorker, completeRun } = deps;
 
   const runsOf = (line) => [...line.workers.values()].filter((w) => w.runner === "fragment");
-  const runningRuns = (line) => runsOf(line).filter((r) => r.status === "running");
+  // A run that has no fragment state is not ours to drive.
+  const runningRuns = (line) => runsOf(line)
+    .filter((r) => r.status === "running" && isObject(r.fragments) && Array.isArray(r.pendingMembers));
   const groupOf = (line, run, fragment) => (line.graph.fragmentGroups || [])
     .find((g) => g.scope === fragment.scope && g.slot === run.node);
 
@@ -123,15 +134,14 @@ function createFragmentRuntime(deps) {
     const node = line.graph.nodes[nodeId];
     const type = line.graph.types[node.type];
     const workspace = type ? type.workspace : undefined;
-    if (type && type.runner === "fragment") {
-      return failFragment(line, run, fragment, `the node '${node.fragment.node}' is a nested slot that cannot start here`);
-    }
     if (workspace !== "integration" && runningCount(line) >= workerCap) {
       run.pendingMembers.push({ fragment: fragment.name, nodeId });
       return saveLine(line);
     }
     const source = line.workers.get(run.validates);
     const inputs = { ...(node.inputs || {}) };
+    const memberFields = { fragmentRun: run.id, fragmentScope: fragment.scope, fragmentEntry: nodeId,
+      fragmentNode: node.fragment.node, startedBy: run.id };
     const memberName = sanitizeName(`${run.validationSource.name}-${fragment.name}-${node.fragment.node}`);
     let out;
     try {
@@ -148,7 +158,10 @@ function createFragmentRuntime(deps) {
           return failFragment(line, run, fragment,
             `no instance of the checked node for '${node.fragment.node}' exists in this run`);
         }
-        out = createSourceChecker(line, nodeId, target, { ...inputs, source: run.validationSource });
+        // A nested slot node starts a nested run here. The member fields go in before the run can end,
+        // so that its completion reaches this run.
+        out = createSourceChecker(line, nodeId, target, { ...inputs, source: { ...run.validationSource, auto: true },
+          memberFields });
       } else if (workspace === "coordinator") {
         out = startFragmentPlanner(line, run, fragment, nodeId);
       } else if (workspace === "integration") {
@@ -162,8 +175,7 @@ function createFragmentRuntime(deps) {
     if (!out || !out.ok) return failFragment(line, run, fragment, (out && out.error) || "the member did not start");
     const member = out.worker;
     if (member) {
-      Object.assign(member, { fragmentRun: run.id, fragmentScope: fragment.scope, fragmentEntry: nodeId,
-        fragmentNode: node.fragment.node, startedBy: run.id });
+      Object.assign(member, memberFields);
       fragment.members.push(member.id);
     }
     saveLine(line);
@@ -219,7 +231,9 @@ function createFragmentRuntime(deps) {
   }
 
   // Creates a run. A running run of the same slot and source is superseded first.
-  function createFragmentRun(line, slotId, source) {
+  // fields.source is the identity of the source run that a chain handoff gives (with "auto"); a planner start
+  // gives none. fields.memberFields are the member fields of a nested run: they are set before the run can end.
+  function createFragmentRun(line, slotId, source, fields = {}) {
     for (const old of runningRuns(line)) {
       if (old.node === slotId && old.validates === source.id) {
         old.superseded = true;
@@ -227,14 +241,22 @@ function createFragmentRuntime(deps) {
       }
     }
     const id = crypto.randomUUID();
-    const sourceHead = gitHead(source.worktree || source.worktreePath);
+    const sourceHead = gitHead(source.worktreePath);
+    const identity = fields.source || {};
+    // The branch is the branch of the source: the report template of a checker shows it.
     const run = { id, lineId: line.id, name: `${source.name}-${slotId}`, node: slotId, runner: "fragment",
+      branch: source.branch || "",
       role: "validator", kind: "fragment", validates: source.id,
       validationSource: { workerId: source.id, name: source.name, branch: source.branch || null,
-        head: sourceHead, repo: source.repo || null, auto: true },
+        head: sourceHead, repo: source.repo || null,
+        ...(identity.invocationId ? { invocationId: identity.invocationId, runId: identity.runId } : {}),
+        auto: identity.auto === true },
       sourceHead, superseded: false, fragments: {}, pendingMembers: [], status: "running", verdict: null,
       lastRunText: "", startedAt: new Date().toISOString(), stopRequested: false, child: null, transcript: [] };
+    Object.assign(run, fields.memberFields || {});
     line.workers.set(id, run);
+    broadcast(line, "worker_spawned", { worker: { id, name: run.name, status: run.status, role: run.role,
+      node: slotId, validates: source.id, runner: "fragment" } });
     const groups = line.graph.fragmentGroups || [];
     const snapshot = (line.repoFragments || {})[source.repo];
     const files = source.changeset && Array.isArray(source.changeset.files) ? source.changeset.files : [];
@@ -243,8 +265,11 @@ function createFragmentRuntime(deps) {
     for (const fragment of applicable) {
       const group = groups.find((g) => g.slot === slotId && g.name === fragment.name && g.repo === source.repo);
       run.fragments[fragment.name] = { name: fragment.name, file: fragment.file, scope: group.scope,
-        scopePath: group.scopePath, status: "running", entries: group.entry, members: [], results: [],
+        scopePath: group.scopePath, status: "running", entries: group.entry || [], members: [], results: [],
         reason: null };
+      if (!(group.entry && group.entry.length)) {
+        failFragment(line, run, run.fragments[fragment.name], "the fragment has no entry nodes");
+      }
     }
     saveLine(line);
     slog("info", "fragment.run.created", { lineId: line.id, workerId: id, fragments: Object.keys(run.fragments) });
@@ -294,21 +319,20 @@ function createFragmentRuntime(deps) {
     finishIfDone(line, run);
   }
 
-  // After a restart a member that ran has no process: its fragment fails.
+  // After a restart no member has a process. The load already set its running status to stopped.
+  // A running fragment with a member that has no final result cannot end: it fails.
   function recoverAfterLoad(line) {
     for (const run of runningRuns(line)) {
       for (const fragment of Object.values(run.fragments)) {
-        const ran = fragment.members.some((id) => {
-          const member = line.workers.get(id);
-          return member && member.status === "running";
-        });
-        if (ran) failFragment(line, run, fragment, "the router restarted while the member ran");
+        const lost = fragment.members.some((id) => !fragment.results.some((r) => r.from === id && r.final));
+        if (lost) failFragment(line, run, fragment, "the router restarted while the member ran");
       }
       finishIfDone(line, run);
     }
+    drainPending(line);
   }
 
   return { createFragmentRun, drainPending, receive, concludeFragment, memberEnded, stop, reportText, recoverAfterLoad };
 }
 
-module.exports = { createFragmentRuntime, serializeFragmentRun, restoreFragmentRun };
+module.exports = { createFragmentRuntime, serializeFragmentRun, restoreFragmentRun, fragmentRunView };

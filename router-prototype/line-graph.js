@@ -30,7 +30,7 @@ function phaseOfType(resolved, typeName) {
     seen.add(name);
     name = types[name].extends;
   }
-  if (name === "script-check") return "validator";
+  if (name === "script-check" || name === "repo-fragment") return "validator";
   if (name === "wait") return "wait";
   for (const [phase, root] of Object.entries(PHASE_TYPES)) if (root === name) return phase;
   return null;

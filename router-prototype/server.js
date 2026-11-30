@@ -42,7 +42,8 @@ const { checkCall, checkLineValues, requiredFields, introspect } = require("./ca
 const { renderReports, kindOfNode } = require("./report-interaction");
 const { createChainRuntime, pickChainFields, serializeChain, restoreChain, restorePendingHandoffs,
   chainDashboardFields } = require("./chain-runtime");
-const { starterOf } = require("./starter-routing");
+const { starterOf, memberFieldsOf } = require("./starter-routing");
+const { createFragmentRuntime, serializeFragmentRun, restoreFragmentRun, fragmentRunView } = require("./fragment-runtime");
 const { createWaitRuntime, findWorker: findLineWorker, serializeWait, restoreWait } = require("./wait-runtime");
 const { memberStates } = require("./wait-node");
 const { describeFailure } = require("./run-failure");
@@ -663,7 +664,8 @@ function dashboardStateForLine(line) {
       error: w.error === true, ...compactionFields(w, line),
       ...scopeSummary(w, line.workers),
       ...(w.kind === "integration" ? { merged: integrationMerged(w) } : {}),
-      ...scriptCheckFields(w),
+      ...scriptCheckFields(w), ...memberFieldsOf(w),
+      ...(w.runner === "fragment" ? { fragments: fragmentRunView(w) } : {}),
       transcript: serializeWorkerTranscript(w, 50),
       activity: w.activity || null,
     })) };
@@ -1033,6 +1035,7 @@ function saveLine(line) {
           lastError: w.lastError || null,
           kind: w.kind || "standard", validatedCommit: w.validatedCommit || null,
           ...(w.runner === "wait" ? serializeWait(w) : {}),
+          ...(w.runner === "fragment" ? serializeFragmentRun(w) : {}), ...memberFieldsOf(w),
           runner: w.runner || null, scriptSpec: w.scriptSpec || null,
           checkedCommit: w.checkedCommit || null, checkResults: w.checkResults || null,
           afterChecks: w.afterChecks || [] })) }));
@@ -1391,11 +1394,17 @@ try {
 }
 
 function runningCount(line) {
-  // A wait worker has no process: it does not count against the worker cap.
-  return [...line.workers.values()].filter((w) => w.status === "running" && w.runner !== "wait").length;
+  // A wait worker and a fragment run have no process: they do not count against the worker cap.
+  return [...line.workers.values()]
+    .filter((w) => w.status === "running" && w.runner !== "wait" && w.runner !== "fragment").length;
 }
 
 function spawnWorker(line, worker, prompt, resume) {
+  if (worker.runner === "fragment") {
+    // A fragment run has no process: its runtime completes it.
+    slog("warn", "fragment.run.spawn.refused", { lineId: line.id, workerId: worker.id });
+    return;
+  }
   if (worker.runner === "script") {
     return spawnScriptWorker(line, worker, { saveLine, broadcast, workerClosed, appendTranscript,
       resolveNodeSettings, slog, lineDir: (l) => l.workdir });
@@ -1535,6 +1544,8 @@ function workerClosed(line, worker, code, signal, workerRunOutput = new Invocati
     reportChars: report.length,
     report: preview(report, 300),
     error: worker.lastError ? preview(worker.lastError, 500) : undefined });
+  // A member of a fragment that ended without a result fails its fragment.
+  if (worker.fragmentRun) fragmentRuntime.memberEnded(line, worker);
   // The failure detail for the planner wake prompts; empty when the run
   // left none (completed or stopped runs).
   // Planner wakes about this worker go to its starter: a fragment run or instance, else the line planner.
@@ -1618,6 +1629,7 @@ function workerClosed(line, worker, code, signal, workerRunOutput = new Invocati
   }
   waitRuntime.checkAll(line);
   chain.drainPendingHandoffs(line);
+  fragmentRuntime.drainPending(line);
 }
 
 // The delivery of fragment runs (fragment-runtime.js receive). T5c sets it. Null: the line planner gets the text.
@@ -1636,7 +1648,9 @@ function tellStarter(line, worker, text, meta = {}) {
       slog("warn", "starter.no_fragment_delivery", { lineId: line.id, workerId: worker.id, runId: starter.run.id });
       return toPlanner();
     }
-    return fragmentDelivery(line, starter.run, { from: worker, text, outcome: meta.outcome, final: meta.final });
+    // A delivery that returns false did not take the message: the line planner gets it.
+    const taken = fragmentDelivery(line, starter.run, { from: worker, text, outcome: meta.outcome, final: meta.final });
+    return taken === false ? toPlanner() : taken;
   }
   if (starter.orphan) {
     slog("warn", "starter.orphan", { lineId: line.id, workerId: worker.id, startedBy: worker.startedBy });
@@ -1651,6 +1665,51 @@ const waitRuntime = createWaitRuntime({ saveLine, slog, broadcast, runningCount,
 const chain = createChainRuntime({ saveLine, slog, runningCount, workerCap: WORKER_CAP, afterGate,
   createSourceChecker, sourceIdentity, reportForValidation, deliverToInstance, enqueueRequest,
   interactionReportRequest, wait: waitRuntime, broadcast, tellStarter });
+
+// Stops a worker: the wait worker, the process or the compaction. Returns false when nothing runs.
+function stopWorker(line, worker) {
+  if (worker.runner === "wait") waitRuntime.stop(line, worker);
+  else if (worker.child) {
+    worker.stopRequested = true;
+    worker.child.kill("SIGTERM");
+  } else if (worker.compactChild) {
+    worker.stopRequested = true;
+    worker.compactChild.kill("SIGTERM");
+  } else return false;
+  return true;
+}
+
+// Completes a fragment run on the normal path of a checker: the report text is the run text, so the port
+// filter and the report, rework, handoff and arrive routing apply.
+function completeRun(line, run) {
+  workerClosed(line, run, 0, null, { text: () => run.lastRunText }, { outcome: "ok" });
+}
+
+const gitHead = (dir) => {
+  const out = spawnSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8", timeout: 10000 });
+  return !out.error && out.status === 0 && out.stdout.trim() ? out.stdout.trim() : null;
+};
+
+// A fragment member that has its own worktree: the runtime gives the task as "task" and the other inputs
+// as plain fields. createOwnWorktree takes "prompt" and "extra".
+function createFragmentMember(line, nodeId, fields) {
+  const { task, repo, base, name, trackerTicket, ...others } = fields;
+  return createOwnWorktree(line, nodeId, { name, prompt: task, repo, base, trackerTicket, extra: others,
+    persona: line.graph.nodes[nodeId].type.startsWith("frontend") ? "frontend" : "backend",
+    // The checkers after the member need the criteria: the task of the member is the default.
+    chainFields: pickChainFields(line.graph, nodeId, { criteria: task, ...others }) });
+}
+
+// The runtime of the repository fragment slot (fragment-runtime.js). T6 adds the fragment planner.
+const fragmentRuntime = createFragmentRuntime({ saveLine, slog, broadcast, runningCount, workerCap: WORKER_CAP,
+  gitHead, createOwnWorktree: createFragmentMember, createSourceChecker, createIntegration, stopWorker, completeRun,
+  startFragmentPlanner: () => ({ ok: false, error: "fragment planners are not supported yet" }) });
+setFragmentDelivery((line, run, result) => {
+  // A starter that is no real run (no fragment state) cannot take the message.
+  if (!run.fragments || typeof run.fragments !== "object") return false;
+  fragmentRuntime.receive(line, run, result);
+  return true;
+});
 
 function sendFailure(res, out) {
   const { ok, status, ...body } = out;
@@ -1998,7 +2057,9 @@ function createSourceChecker(line, nodeId, sourceInstance, fields) {
   const { source, criteria, report, afterChecks = [] } = fields;
   // The cap counts running workers and validators together. A validator never waits in a queue:
   // the planner gets 409 and calls start again when a slot frees.
-  if (runningCount(line) >= WORKER_CAP) {
+  // A fragment run has no process: the cap does not stop it.
+  const isFragment = line.graph.types[line.graph.nodes[nodeId].type].runner === "fragment";
+  if (!isFragment && runningCount(line) >= WORKER_CAP) {
     return fail(409, `cap reached: ${WORKER_CAP} workers/validators are running concurrently - wait for completions first`, { code: "WORKER_CAP" });
   }
   // Stale-state defense: measure the change set again immediately before the validator is created.
@@ -2022,6 +2083,10 @@ function createSourceChecker(line, nodeId, sourceInstance, fields) {
       slog("warn", "changeset.oversize-at-validation", { lineId: line.id,
         workerId: implWorker.id, total: cs.total, limit: cs.limit });
     }
+  }
+  if (isFragment) {
+    const run = fragmentRuntime.createFragmentRun(line, nodeId, implWorker, fields);
+    return run.ok ? { ...run, response: { validatorId: run.worker.id } } : run;
   }
   const isScript = line.graph.types[line.graph.nodes[nodeId].type].runner === "script";
   const prefix = isScript ? "check" : "validator";
@@ -2862,14 +2927,15 @@ const routeRequest = (req, res) => {
     if (!worker) return json(res, 404, { error: "no such worker" });
     slog("info", "worker.stop", { lineId: line.id, workerId: worker.id,
       name: worker.name, role: worker.role, wasRunning: !!worker.child });
-    if (worker.runner === "wait") {
-      waitRuntime.stop(line, worker);
-    } else if (worker.child) {
-      worker.stopRequested = true;
-      worker.child.kill("SIGTERM");
-    } else if (worker.compactChild) {
-      worker.stopRequested = true;
-      worker.compactChild.kill("SIGTERM");
+    if (worker.runner === "fragment") {
+      // The run stops its members. Its starter hears that the run did not complete.
+      fragmentRuntime.stop(line, worker, "stopped by request");
+      broadcast(line, "worker_status", { workerId: worker.id, status: worker.status, verdict: null,
+        runner: "fragment" });
+      tellStarter(line, worker, `FRAGMENT RUN STOPPED - the run '${worker.name}' of slot '${worker.node}' was stopped.`
+        + " Its members are stopped.", { wake: true, final: true });
+    } else if (stopWorker(line, worker)) {
+      // The stop is under way: workerClosed reports it.
     } else {
       const sid = worker.sessionId || "unknown";
       enqueue(line, `WORKER STOPPED - '${worker.name}' (workerId ${worker.id}, session ${sid}) was stopped (user request or timeout). Decide whether to restart it with an updated prompt (new name) or to proceed.`);
@@ -3570,8 +3636,12 @@ function loadLines() {
         ? migration.workerRepo : w.repo || null;
       const workers = new Map();
       for (const w of meta.workers || []) {
+        if (w.runner === "fragment") {
+          workers.set(w.id, { ...restoreFragmentRun(w, meta.id), ...memberFieldsOf(w) });
+          continue;
+        }
         if (w.role === "validator") continue;
-        if (w.runner === "wait") { workers.set(w.id, restoreWait(w, meta.id)); continue; }
+        if (w.runner === "wait") { workers.set(w.id, { ...restoreWait(w, meta.id), ...memberFieldsOf(w) }); continue; }
         workers.set(w.id, { id: w.id, lineId: meta.id, name: w.name,
           role: "implementor",
           validates: null, prompt: typeof w.prompt === "string" ? w.prompt : null,
@@ -3596,10 +3666,10 @@ function loadLines() {
           lastCompletedInvocationId: w.lastCompletedInvocationId || null,
           baseCommit: w.baseCommit || null, changeset: w.changeset || null,
           validatedCommit: w.validatedCommit || null,
-          ...baseFields(w), ...restoreChain(w) });
+          ...memberFieldsOf(w), ...baseFields(w), ...restoreChain(w) });
       }
       for (const w of meta.workers || []) {
-        if (w.role !== "validator") continue;
+        if (w.role !== "validator" || w.runner === "fragment") continue;
         const impl = workers.get(w.validates);
         if (!impl && w.kind !== "integration") continue;
         workers.set(w.id, { id: w.id, lineId: meta.id, name: w.name,
@@ -3630,7 +3700,7 @@ function loadLines() {
           lastCompletedInvocationId: w.lastCompletedInvocationId || null,
           baseCommit: w.baseCommit || null, changeset: w.changeset || null,
           validatedCommit: w.validatedCommit || null,
-          ...baseFields(w) });
+          ...memberFieldsOf(w), ...baseFields(w) });
       }
       const started = meta.started === true || !!meta.sessionId;
       const inventory = new Map();
@@ -3693,6 +3763,8 @@ function loadLines() {
       saveLine(line);
       if (line.queue.length) pump(line);
       waitRuntime.recoverAfterLoad(line);
+      // Before the chain: a lost member fails its fragment with its own reason.
+      fragmentRuntime.recoverAfterLoad(line);
       chain.recoverAfterLoad(line);
     } catch (error) {
       slog("error", "boot.line-load-failed", { directory: entry.name, error: String(error.message || error) });
