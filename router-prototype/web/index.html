@@ -798,6 +798,14 @@ window.addEventListener("DOMContentLoaded", () => {
     panel.hidden = cards.length === 0;
   }
 
+  // The live state of the fragment member nodes follows the workers: draw the graph again when it changes.
+  function refreshFragmentState(st) {
+    const groups = st.pipeGraph && st.pipeGraph.fragmentGroups;
+    if (!groups || !groups.length || !st.pipeGraphBox) return;
+    const ids = groups.flatMap((g) => g.nodes);
+    if (JSON.stringify(pipelineUI.fragmentMemberStates([...st.workers.values()], ids)) !== st.fragStateSig) renderPipelineGraph(st);
+  }
+
   function renderGraph(st) {
     renderChainPanel(st);
     refreshFragmentState(st);
@@ -2219,14 +2227,6 @@ window.addEventListener("DOMContentLoaded", () => {
       li.textContent = line;
       st.pipeEdgesList.appendChild(li);
     }
-  }
-
-  // The live state of the fragment member nodes follows the workers: draw the graph again when it changes.
-  function refreshFragmentState(st) {
-    const groups = st.pipeGraph && st.pipeGraph.fragmentGroups;
-    if (!groups || !groups.length || !st.pipeGraphBox) return;
-    const ids = groups.flatMap((g) => g.nodes);
-    if (JSON.stringify(pipelineUI.fragmentMemberStates([...st.workers.values()], ids)) !== st.fragStateSig) renderPipelineGraph(st);
   }
 
   function setLineTab(st, tab) {
