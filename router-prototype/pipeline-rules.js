@@ -392,7 +392,7 @@ function ruleR17(c) {
   return out;
 }
 
-// R21: a normal pipeline does not use the fragment boundary 'parent'.
+// R21: a normal pipeline does not use the fragment boundary 'parent' or the interaction 'conclude'.
 function ruleR21(c) {
   if (c.fragment) return [];
   const out = [];
@@ -404,6 +404,9 @@ function ruleR21(c) {
   for (const e of c.edges) {
     if (e.from === FRAGMENT_PARENT || e.to === FRAGMENT_PARENT) {
       add(`edge ${e.from} -> ${e.to}: '${FRAGMENT_PARENT}' is reserved for repository fragments`);
+    }
+    if ((e.interactions || []).includes("conclude")) {
+      add(`edge '${e.from} -> ${e.to}': the interaction 'conclude' is allowed only in a repository fragment`);
     }
   }
   return out;

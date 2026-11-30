@@ -638,3 +638,9 @@ test("R21: a normal pipeline cannot use the type, the id or an edge of parent", 
 test("R21: the built-in pipelines have no R21 error", () => {
   assert.deepEqual(messages(parse(DEFAULT), "R21"), []);
 });
+
+test("R21: a normal pipeline cannot use the interaction conclude", () => {
+  const p = parse(DEFAULT.replace("- planner -> integration: start", "- planner -> integration: start, conclude"));
+  assert.match(messages(p, "R21").join("\n"), /edge 'planner -> integration': the interaction 'conclude' is allowed only in a repository fragment/);
+  assert.deepEqual(checkFragment(parse(FRAGMENT)).filter((e) => e.rule === "R21"), []);
+});
