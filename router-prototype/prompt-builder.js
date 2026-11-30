@@ -223,7 +223,7 @@ function chainLines(graph, caller, scope = null) {
   const resolved = scopedGraph(graph, scope);
   const isWait = (id) => resolved.types[resolved.nodes[id].type].runner === "wait";
   const lines = [];
-  for (const head of startedNodes(resolved, caller)) {
+  for (const head of startedNodes(graph, caller, scope)) {
     const stage = stageOf(resolved, head);
     if (stage.length === 0 || isWait(head)) continue;
     const together = stage.length > 1 ? " at the same time" : "";

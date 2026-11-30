@@ -14,7 +14,7 @@ const {
 } = require("../line-graph");
 const { graphRelations } = require("../graph-relations");
 const { introspect } = require("../call-fields");
-const { gateLines, chainLines } = require("../prompt-builder");
+const { gateLines, chainLines, startedNodes } = require("../prompt-builder");
 const { requiredChecksOf } = require("../line-repos");
 
 const ROOT = path.join(__dirname, "..");
@@ -61,6 +61,23 @@ nodes:
 edges:
   - lead -> impl: start, feedback, accept
   - impl -> lead: report
+  - lead -> parent: conclude
+`;
+
+// A fragment with a chain: the planner starts impl, and impl hands off to val.
+const CHAIN = `
+name: chain
+entry: [lead]
+nodes:
+  lead: { type: planner, inputs: { task: "Plan the work." } }
+  impl: { type: backend-implementor }
+  val: { type: backend-validator, checks: [impl], maxRounds: 2 }
+edges:
+  - lead -> impl: start, feedback, accept
+  - impl -> val: handoff
+  - impl -> lead: report
+  - val -> impl: rework
+  - val -> lead: report
   - lead -> parent: conclude
 `;
 
@@ -293,3 +310,47 @@ for (const name of builtinPipelineNames(fs, ROOT)) {
     assert.deepEqual(chainLines(expanded, graph.start), chainLines(graph, graph.start));
   });
 }
+
+test("chainLines and startedNodes: scope id, line scope and expanded nodes", () => {
+  const chain = parsed(CHAIN, "apps/chain/.duck/pipeline.yaml");
+  const graph = expand({ app: snapshot(chain, web) }, withSlot("choreographed"));
+  const plain = withSlot("choreographed");
+  const caller = "slot--app--chain--lead";
+  const scope = "slot--app--chain";
+  const inScope = new Set(graph.fragmentGroups.find((g) => g.scope === scope).nodes);
+
+  assert.deepEqual(startedNodes(graph, caller, scope), ["slot--app--chain--impl"]);
+  const lines = chainLines(graph, caller, scope);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /After 'slot--app--chain--impl' finishes, the router starts 'slot--app--chain--val'/);
+  const named = lines.join(" ").match(/'[^']+'/g).map((q) => q.slice(1, -1));
+  assert.ok(named.every((id) => inScope.has(id)), `only nodes of the scope: ${named}`);
+
+  // Without a scope the expanded nodes do not appear, and the caller of the scope is unknown.
+  assert.deepEqual(startedNodes(graph, caller), []);
+  assert.deepEqual(chainLines(graph, caller), chainLines(plain, caller));
+  assert.deepEqual(startedNodes(graph, "planner"), startedNodes(plain, "planner"));
+  assert.deepEqual(chainLines(graph, "planner"), chainLines(plain, "planner"));
+  assert.equal(startedNodes(graph, "planner").some((id) => id.includes("--app--")), false);
+  assert.equal(chainLines(graph, "planner").join(" ").includes("--app--"), false);
+  // The line caller sees nothing of the scope.
+  assert.deepEqual(startedNodes(graph, "planner", scope), []);
+});
+
+test("a fragment whose node id exists in the graph is skipped without node, edge or group", () => {
+  // The id of the first node of the fragment 'web' is the id of a line node.
+  const graph = withSlot();
+  graph.nodes["slot--app--web--docs"] = { type: "backend-implementor" };
+  const before = clone(graph);
+  const result = expand({ app: snapshot(web, lead) }, graph);
+  assert.deepEqual(graph, before);
+  assert.deepEqual(result.fragmentGroups.map((g) => g.name), ["lead"]);
+  assert.equal(result.nodes["slot--app--web--docs"].fragment, undefined);
+  assert.equal(expandedIds(result).some((id) => id.startsWith("slot--app--web--")), false);
+  assert.equal(Object.keys(result.nodes).some((id) => id.startsWith("slot--app--web--") && id !== "slot--app--web--docs"), false);
+  assert.equal(result.edges.some((e) => e.fragmentScope === "slot--app--web"), false);
+  assert.equal(result.edges.some((e) => String(e.from).startsWith("slot--app--web--")), false);
+  assert.equal(scopeOf(result, "slot--app--web--docs"), null);
+  // The other fragment is expanded as usual.
+  assert.ok(result.nodes["slot--app--lead--lead"].fragment);
+});
