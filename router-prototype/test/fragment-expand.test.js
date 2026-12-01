@@ -354,3 +354,24 @@ test("a fragment whose node id exists in the graph is skipped without node, edge
   // The other fragment is expanded as usual.
   assert.ok(result.nodes["slot--app--lead--lead"].fragment);
 });
+
+const DEFAULTS_WEB = WEB.replace("name: web\n", 'name: web\ndefaults: { prompt: "Work only inside apps/web/." }\n');
+
+test("the defaults prompt of a fragment reaches its group; a fragment without defaults has none", () => {
+  const withDefaults = parsed(DEFAULTS_WEB, "apps/web/.duck/pipeline.yaml");
+  const graph = expand({ app: snapshot(withDefaults, lead) });
+  const group = (name) => graph.fragmentGroups.find((g) => g.name === name);
+  assert.equal(group("web").defaultsPrompt, "Work only inside apps/web/.");
+  assert.equal("defaultsPrompt" in group("lead"), false);
+});
+
+test("the defaults prompt survives the graph copy, the view and a save and load round trip", () => {
+  const withDefaults = parsed(DEFAULTS_WEB, "apps/web/.duck/pipeline.yaml");
+  const graph = expand({ app: snapshot(withDefaults) });
+  const saved = JSON.parse(JSON.stringify(graph));
+  assert.deepEqual(saved.fragmentGroups, graph.fragmentGroups);
+  assert.equal(saved.fragmentGroups[0].defaultsPrompt, "Work only inside apps/web/.");
+  assert.equal(graphView(saved).fragmentGroups[0].defaultsPrompt, "Work only inside apps/web/.");
+  // A second expansion on the loaded graph gives the same group.
+  assert.deepEqual(expandFragmentSlots(saved, { app: snapshot(withDefaults) }, catalog).fragmentGroups, graph.fragmentGroups);
+});

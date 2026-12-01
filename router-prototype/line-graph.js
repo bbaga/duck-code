@@ -205,6 +205,9 @@ function expandFragmentSlots(graph, repoFragments, catalog) {
     }
     groups.push({ scope: scopeId, slot: slotId, repo, name: fragment.name, file: fragment.file, scopePath: fragment.scope,
       depth, parentScope, nodes: expanded, entry: fragment.entry.map(newId), planner });
+    // The fragment is a self-contained pipeline: its nodes use its own defaults prompt (see prompt-builder.js).
+    const defaultsPrompt = fragment.defaults && fragment.defaults.prompt;
+    if (typeof defaultsPrompt === "string") groups[groups.length - 1].defaultsPrompt = defaultsPrompt;
     // A slot inside the fragment is a nested slot. It never expands the fragments of its ancestors.
     for (const id of ids) {
       if (isSlot(out.nodes[newId(id)])) {

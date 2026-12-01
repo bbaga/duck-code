@@ -27,6 +27,14 @@ const PROTOCOL_MARKER = /<!-- protocol:(?:start|end) -->\n?/g;
 // The task marker (see template.js) splits a type body into the role part
 // (before) and the task part (after). A prompt has at most one marker.
 
+// The defaults prompt of a node. A node of a fragment uses the defaults prompt of
+// its own fragment group (none when the fragment has none), never the line one.
+function defaultsPromptOf(resolved, node) {
+  if (!node.fragment) return resolved.defaults && resolved.defaults.prompt;
+  const group = (resolved.fragmentGroups || []).find((g) => g.scope === node.fragment.scope);
+  return group ? group.defaultsPrompt : undefined;
+}
+
 // Render the pieces of the prompt: the parts in order, each rendered and
 // cleaned. The marker stays in the rendered text.
 function renderParts(resolved, nodeId, routerValues, callerValues) {
@@ -47,7 +55,7 @@ function renderParts(resolved, nodeId, routerValues, callerValues) {
   }
 
   const values = { ...caller, ...router };
-  const rendered = [type.body, resolved.defaults && resolved.defaults.prompt, node.prompt]
+  const rendered = [type.body, defaultsPromptOf(resolved, node), node.prompt]
     .map((p, i) => ({ p, i }))
     .filter(({ p }) => typeof p === "string" && p.trim() !== "")
     .map(({ p, i }) => ({ i, text: render(p, values, { keepTaskMarker: true }).replace(PROTOCOL_MARKER, "").replace(/\n+$/, "") }))
