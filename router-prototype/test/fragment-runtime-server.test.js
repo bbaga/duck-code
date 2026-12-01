@@ -127,10 +127,12 @@ function seedSource(line) {
   meta.started = true;
   meta.planApproved = true;
   // The members take their harness from the slot: they run on the fake claude.
-  meta.nodeSettings = { "repo-checks": { harness: "claude", model: "fake-model", effort: "medium" } };
+  // The source takes the same fake harness, so that a feedback run of the source ends at once.
+  const fake = { harness: "claude", model: "fake-model", effort: "medium" };
+  meta.nodeSettings = { "repo-checks": fake, "backend-impl": fake };
   meta.workers = [{ id: "i1", name: "impl", node: "backend-impl", role: "implementor", persona: "backend",
     status: "completed", repo: "app", branch: `b/impl-${line.id}`, runGeneration: 1,
-    lastCompletedInvocationId: "inv-1", lastRunText: "report of impl", baseCommit, worktreePath: worktree }];
+    sessionId: "seed-session", lastCompletedInvocationId: "inv-1", lastRunText: "report of impl", baseCommit, worktreePath: worktree }];
   fs.writeFileSync(path.join(line.dir, "line.json"), JSON.stringify(meta));
 }
 
@@ -159,7 +161,7 @@ test.before(async () => {
   // Lines load at boot: make them with a first router, seed them, then start the router for the cases.
   await start();
   const names = { pass: "svc/a.txt", fail: "svc/b.txt", outside: "other.txt", restart: "svc/c.txt",
-    stop: "svc/d.txt", state: "svc/e.txt", rerun: "svc/f.txt" };
+    stop: "svc/d.txt", state: "svc/e.txt", rerun: "svc/f.txt", rework: "svc/g.txt" };
   for (const [key, file] of Object.entries(names)) lines[key] = await makeLine(key, file);
   await stopRouter(router);
   for (const line of Object.values(lines)) seedSource(line);
@@ -265,6 +267,57 @@ test("a second run for the same source starts its member with a new name and a n
   await wait(300);
   assert.equal(requestsOf(line).length, 1, "one report: the superseded run gives none");
   assert.match(reportsOf(line)[0], /VERDICT: PASS/);
+});
+
+test("rework path: run 1 completes, the source gets feedback, run 2 starts with a new name", { timeout: 60_000 }, async () => {
+  const line = lines.rework;
+  const workers = () => readLine(line).workers;
+  const runs = () => workers().filter((w) => w.runner === "fragment");
+  const docsMembers = () => workers().filter((w) => w.fragmentNode === "docs" && !w.runner);
+  setVerdict("PASS");
+  assert.equal((await startSlot(line)).status, 201);
+  await until(() => runs().find((r) => r.status === "completed"), "run 1 completes");
+  await until(() => requestsOf(line).length === 1, "the report of run 1");
+  const [run1] = runs();
+  const [first] = docsMembers();
+  assert.equal(run1.verdict, "pass");
+  assert.equal(first.name, "impl-root-docs");
+  // The source gets feedback and completes again.
+  const before = workers().find((w) => w.id === "i1").lastCompletedInvocationId;
+  const feedback = await call("POST", `/api/protocol/lines/${line.id}/interactions/feedback`,
+    { instance: "i1", instructions: "Rework the change." });
+  assert.equal(feedback.status, 202, JSON.stringify(feedback.body));
+  await until(() => { const w = workers().find((x) => x.id === "i1");
+    return w.status === "completed" && w.lastCompletedInvocationId !== before; }, "the source completes again");
+  // Run 2 starts while the members of run 1 stay in the line.
+  const second = await startSlot(line);
+  assert.equal(second.status, 201, JSON.stringify(second.body));
+  await until(() => runs().filter((r) => r.status === "completed").length === 2, "run 2 completes");
+  const run2 = runs().find((r) => r.id !== run1.id);
+  assert.equal(run2.verdict, "pass");
+  assert.notEqual(run2.superseded, true);
+  assert.equal(runs().find((r) => r.id === run1.id).superseded, false);
+  const members = docsMembers();
+  assert.equal(members.length, 2);
+  const kept = members.find((m) => m.id === first.id);
+  const fresh = members.find((m) => m.id !== first.id);
+  assert.equal(kept.name, "impl-root-docs");
+  assert.equal(fresh.name, "impl-root-docs-2");
+  assert.notEqual(fresh.branch, kept.branch);
+  assert.equal(fresh.startedBy, run2.id);
+  for (const run of runs()) {
+    for (const fragment of Object.values(run.fragments)) assert.equal(fragment.reason, null);
+  }
+  // The planner gets the report of run 1, the report of the source and the report of run 2, in this order.
+  await until(() => requestsOf(line).length === 3, "the report of run 2");
+  await wait(300);
+  const reports = reportsOf(line);
+  assert.equal(reports.length, 3, "no other request reaches the planner");
+  const slotReports = reports.filter((r) => /FRAGMENT REPORT/.test(r));
+  assert.equal(slotReports.length, 2, "one slot report for each run");
+  assert.equal(reports.indexOf(slotReports[1]), 2, "the report of run 2 is the last request");
+  assert.match(slotReports[1], /VERDICT: PASS/);
+  assert.doesNotMatch(JSON.stringify(readLine(line)), /already exists/);
 });
 
 test("the dashboard state shows the fragments of the run and the fields of the members", { timeout: 60_000 }, async () => {
