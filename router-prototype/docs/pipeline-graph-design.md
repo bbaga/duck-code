@@ -542,6 +542,25 @@ pipeline of the line runs the fragments. The slot has the ports `.pass` and
 `.fail`. The router detects the fragments one time for each repository and
 keeps a frozen snapshot.
 
+Short rules, as the code does them:
+
+- A slot gate closes the line integration of an implementor in the `checks`
+  of the slot when a fragment applies and the slot has no PASS on the latest
+  run. `accept` and other validators do not bypass it. The reasons are
+  `fragment-check-missing`, `fragment-check-running` and `fragment-check-fail`.
+  The `accept` answer has a warning that names the slot.
+- A fragment implementor enters the integration when its run is not
+  superseded and has PASS on the latest run of its source. It merges after its
+  source. The integration node of a fragment has the branch
+  `integration/fragint-<8 run id>-<8 id>`.
+- An expanded node uses the `defaults` prompt of its own fragment in place of
+  the line `defaults` prompt.
+- A member name is `<source>-<fragment>-<node>`. The router adds `-2`, `-3`
+  when the name or its branch is used.
+- A slot checks only the change set of the line implementors in its `checks`.
+  It does not apply again to the change set of a member. The checkers of the
+  fragment must review the work of the member.
+
 This document does not repeat the details. The file format, the rules F0 to
 F9, the runtime, the fragment planner, the integration gate and the API are in
 `README.md`, section "Repository fragments".

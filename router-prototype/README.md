@@ -257,7 +257,7 @@ A fragment file is a pipeline file with `entry` instead of `start`.
 |---|---|
 | `name` | Required. 1 to 40 characters of `a-z`, `0-9` and `-` (`^[a-z0-9][a-z0-9-]{0,39}$`). It is unique in a repository. |
 | `description` | Optional text. |
-| `defaults` | Optional. Only `prompt` is allowed. The router checks it (R7). It does not add the text to the prompts of the expanded nodes. |
+| `defaults` | Optional. Only `prompt` is allowed. The router checks it (R7). An expanded node uses it in place of the line `defaults` prompt (see "Defaults prompt"). |
 | `entry` | Required. A non-empty list of node ids. The run starts these nodes. |
 | `nodes` | Required. 1 to 30 nodes. An id has at most 20 characters. |
 | `edges` | Optional. Same format as in a pipeline file. |
@@ -405,6 +405,26 @@ edges:
   fragment whose ids are not valid or already used is skipped.
 - A `checks: [parent]` becomes the `checks` of the slot.
 
+#### Defaults prompt
+
+- An expanded node uses the `defaults` prompt of its own fragment in place of
+  the `defaults` prompt of the line.
+- When the fragment has no `defaults` prompt, the node gets none. It never gets
+  the one of the line.
+- A nested fragment node uses the `defaults` of its own fragment.
+- The caller fields of the fragment `defaults` prompt are required for the
+  node (`"requiredBy": "fragment defaults"`). The caller fields of the line
+  `defaults` prompt are not required.
+
+#### Member names
+
+A fragment member that works in its own worktree is named
+`<source>-<fragment>-<node>`. When the name, or the branch that the name gives,
+is already used in the line, the router adds `-2`, `-3` and so on. This
+happens, for example, after a rework of the source starts a new run. The
+fragment planner name follows the same rule. A member with no own worktree
+(a checker) keeps the plain name.
+
 #### Settings inheritance
 
 The settings `harness`, `model`, `effort`, `maxContext` and `timeLimit` of a
@@ -446,7 +466,7 @@ fragment node come from the first layer that sets the key:
 - The entry nodes start by workspace:
   - `own-worktree` (an implementor): a new worker based on the head of the
     source. Its task starts with a text about the source, the head and the
-    fragment. Its name is `<source>-<fragment>-<node>`.
+    fragment. Its name is `<source>-<fragment>-<node>` (see "Member names").
   - `source` (a checker or a script check): a checker of the source, or of
     the member that the node checks. If no such member exists, the fragment
     fails. The checker gets the report of the source. Its result goes to the run.
@@ -530,23 +550,63 @@ A fragment with a node of type `planner` (rule F6) has a fragment planner.
 
 #### Integration
 
-- A fragment check is a gate. For each slot S whose `checks` has the node of an
-  implementor I: when a fragment applies to the latest change set of I, I needs
-  a PASS of S on its latest run. The blocker reasons are `fragment-check-missing`,
-  `fragment-check-running` and `fragment-check-fail`. `accept` and the PASS of
-  other validators do not bypass it. A checker member never counts as
-  acceptance of the work.
-- An implementor of a fragment (a member) enters the line integration when its
-  run is not superseded, it validates the latest run of its source, and it has
-  PASS. The router skips it when its run is superseded. Else the blocker is
-  `fragment-member-not-passed`. A member merges after its source.
-- An integration node of a fragment merges only the source and the
-  implementors of its own run. Its branch is `integration/fragint-<run>-<id>`.
-- When the gate is closed, the answer of `accept` has a `warning` that names
-  the slot.
-- The planner prompt has this line in `## Gates`: "Before integration, node
+The line integration (`integrationSelection`) reads the fragment runs.
+
+- The slot gate: for each slot S outside a fragment whose `checks` has the
+  node of an implementor I, I needs a PASS of S on its latest run. The gate is
+  open when no fragment applies to the changed files of I. If the router has no
+  file list for I and the repository has fragments, the gate is closed
+  (state `missing`). The router names the fragments that apply.
+- `accept` and the PASS of other validators do not bypass the slot gate. The
+  run of a slot is no acceptance and no validation. Only the gate reads it. A
+  checker member never counts as acceptance of the work.
+- A closed gate gives the blocker of I with the reason
+  `fragment-check-missing`, `fragment-check-running` or `fragment-check-fail`.
+  The router reports the first closed gate of I. Each text starts with
+  `implementor '<name>' (<id>) `. Then:
+
+  | Reason | Text |
+  |---|---|
+  | `fragment-check-missing` | `has no PASS from fragment node '<node>' on its latest run (fragments: <names>)` |
+  | `fragment-check-running` | `has fragment node '<node>' still running on its latest run (fragments: <names>)` |
+  | `fragment-check-fail` | `has no PASS from fragment node '<node>' on its latest run (fragments: <names>)` |
+
+  The text of `fragment-check-fail` is the same as for `fragment-check-missing`.
+  The blocker has the key `checkNode` with the slot node.
+- The `accept` answer has a `warning` for each closed gate: `fragment node
+  '<S>' has no PASS on the latest run (fragments: <names>); integration stays
+  blocked`. The warnings are joined with `; `, also the warning about
+  required script checks.
+- A fragment implementor (a member) enters the line integration only when all
+  of these are true. Its source is included. No run in its chain of runs is
+  `superseded`. The top run is `completed` with the verdict `pass`, and it
+  validates the latest run of its source. The member is `completed`.
+  - The router skips a member whose run is superseded, or whose source is not
+    included. It gives no blocker.
+  - Else the member is blocked with the reason `fragment-member-not-passed`.
+    The text is `fragment implementor '<name>' (<id>) belongs to fragment run
+    '<run name>' that has no PASS on the latest run of '<source name>'`. The
+    router shows this text. The shorter text `belongs to a fragment run that
+    has no PASS on the latest run of its source` is only the generic
+    reason text.
+  - A member merges after its source and after the included members that it
+    builds on. The other workers keep their order.
+- The integration node of a fragment is started with the run id. It selects the
+  source of the run and the members of the run and its nested runs. It does not
+  apply the line gates. A worker in this scope that runs or is not completed
+  blocks it. Its branch is `integration/fragint-<first 8 characters of the run
+  id>-<first 8 characters of the worker id>`.
+- The planner prompt has this line in `## Gates`: `Before integration, node
   '<S>' must PASS on the latest run of every instance of <checks> whose change
-  set touches a detected fragment."
+  set touches a detected fragment.` `<checks>` is the `checks` list of the slot.
+  The line is only for a slot node outside a fragment.
+
+#### Limits
+
+A slot checks only the change set of the line implementors in its `checks`.
+The router does not apply slots again to the change set of a fragment member.
+A member enters the integration when its own fragment run has PASS. The
+checkers of its own fragment must review its work.
 
 #### API
 
