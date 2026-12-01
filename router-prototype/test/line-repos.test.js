@@ -294,3 +294,149 @@ test("afterGate reports missing, running, fail and pass for each node in after",
   assert.equal(gate(chk(a, "ci", { n: 1 }), chk(a, "ci", { n: 2, verdict: "fail" }), chk(a, "lint")).ok, false);
   assert.deepEqual(afterGate([], gateGraph, "plain", a), { ok: true, pending: [], passed: [] });
 });
+
+// ---- the fragment gate and the fragment members ----
+const fragGraph = { types: { impl: { workspace: "own-worktree" }, slot: { runner: "fragment" } },
+  nodes: { api: { type: "impl" }, checks: { type: "slot", checks: ["api"] } } };
+const snapshot = { fragments: [{ name: "svc", scope: "svc/" }, { name: "ui", scope: "ui/" }] };
+const repoFragments = { web: snapshot };
+const changed = (...paths) => ({ changeset: { files: paths.map((p) => ({ path: p })) } });
+const apiWith = (extra = {}) => api({ ...changed("svc/a.txt"), ...extra });
+const slotRun = (i, extra = {}) => chk(i, "checks", { runner: "fragment", ...extra });
+const select = (workers, graph = fragGraph, repos = repoFragments) =>
+  integrationSelection(workers, graph, { repoFragments: repos });
+
+test("fragment gate: missing, running and fail block with the reason and the text; pass includes", () => {
+  const a = apiWith();
+  const missing = select([a, val(a)]);
+  assert.deepEqual(missing.blockers.map((b) => [b.reason, b.checkNode]), [["fragment-check-missing", "checks"]]);
+  assert.match(missing.blockers[0].text,
+    /has no PASS from fragment node 'checks' on its latest run \(fragments: svc\)$/);
+  const running = select([a, val(a), slotRun(a, { status: "running", verdict: null })]);
+  assert.deepEqual(running.blockers.map((b) => b.reason), ["fragment-check-running"]);
+  assert.match(running.blockers[0].text,
+    /has fragment node 'checks' still running on its latest run \(fragments: svc\)$/);
+  const fail = select([a, val(a), slotRun(a, { verdict: "fail" })]);
+  assert.deepEqual(fail.blockers.map((b) => b.reason), ["fragment-check-fail"]);
+  assert.match(fail.blockers[0].text, /has no PASS from fragment node 'checks'/);
+  assert.deepEqual(select([a, val(a), slotRun(a)]).included.map((w) => w.id), ["a"]);
+});
+
+test("fragment gate: no block without an applicable fragment, a slot or repoFragments", () => {
+  const outside = apiWith(changed("other/x.txt"));
+  assert.deepEqual(select([outside, val(outside)]).included.map((w) => w.id), ["a"]);
+  const a = apiWith();
+  const plain = { types: fragGraph.types, nodes: { api: { type: "impl" } } };
+  assert.deepEqual(select([a, val(a)], plain).included.map((w) => w.id), ["a"]);
+  assert.deepEqual(select([a, val(a)], fragGraph, {}).included.map((w) => w.id), ["a"]);
+  assert.deepEqual(integrationSelection([a, val(a)], fragGraph).included.map((w) => w.id), ["a"]);
+});
+
+test("fragment gate: a missing file list closes the gate when the repository has fragments", () => {
+  const a = api();
+  assert.deepEqual(select([a, val(a)]).blockers.map((b) => b.reason), ["fragment-check-missing"]);
+  assert.match(select([a, val(a)]).blockers[0].text, /\(fragments: svc, ui\)$/);
+  assert.deepEqual(select([a, val(a)], fragGraph, { web: { fragments: [] } }).included.length, 1);
+});
+
+test("fragment gate: accept, a validator PASS and a fragment checker do not open it", () => {
+  const accepted = apiWith({ acceptedRuns: [{ runId: 2, invocationId: "inv-a", by: "planner" }] });
+  assert.deepEqual(select([accepted]).blockers.map((b) => b.reason), ["fragment-check-missing"]);
+  const a = apiWith();
+  const member = { ...val(a, { id: "m-check" }), node: "docs-check", fragmentRun: "run1", role: "validator" };
+  assert.deepEqual(select([a, member]).blockers.map((b) => b.reason), ["fragment-check-missing"]);
+  assert.deepEqual(select([a, val(a), slotRun(a, { verdict: "fail" })]).blockers.map((b) => b.reason),
+    ["fragment-check-fail"]);
+});
+
+// A source "a", its run "r1" on the latest run of a, and a member "m1" of the run.
+const runOfSource = (extra = {}) => ({ id: "r1", name: "a-checks", runner: "fragment", role: "validator", kind: "fragment",
+  node: "checks", validates: "a", status: "completed", verdict: "pass", superseded: false,
+  validationSource: { workerId: "a", runId: 2, invocationId: "inv-a" }, ...extra });
+const memberOf = (id, extra = {}) => impl(id, { node: "api", fragmentRun: "r1", ...extra });
+const ids = (out) => out.included.map((w) => w.id);
+const noGate = apiWith(changed("other/x.txt"));
+
+test("fragment member: included on a PASS run of the latest source run, skipped when superseded", () => {
+  const a = { ...noGate, acceptedRuns: [{ runId: 2, invocationId: "inv-a", by: "planner" }] };
+  const m = memberOf("m1");
+  assert.deepEqual(ids(select([m, a, runOfSource()])), ["a", "m1"]);
+  const old = select([m, a, runOfSource({ superseded: true })]);
+  assert.deepEqual([ids(old), old.blockers], [["a"], []]);
+  // A superseded parent run also skips a nested member.
+  const nested = runOfSource({ id: "r2", fragmentRun: "r1", validates: "m1",
+    validationSource: { workerId: "m1", runId: 2, invocationId: "inv-m1" } });
+  const deep = memberOf("m2", { fragmentRun: "r2" });
+  assert.deepEqual(ids(select([a, m, runOfSource(), nested, deep])), ["a", "m1", "m2"]);
+  const parentOld = select([a, m, runOfSource({ superseded: true }), nested, deep]);
+  assert.deepEqual([ids(parentOld), parentOld.blockers], [["a"], []]);
+});
+
+test("fragment member: blocked on a FAIL run or a run of an older source run", () => {
+  const a = { ...noGate, acceptedRuns: [{ runId: 2, invocationId: "inv-a", by: "planner" }] };
+  const m = memberOf("m1");
+  const failed = select([a, m, runOfSource({ verdict: "fail" })]);
+  assert.deepEqual(failed.blockers.map((b) => [b.workerId, b.reason]), [["m1", "fragment-member-not-passed"]]);
+  assert.equal(failed.blockers[0].text,
+    "fragment implementor 'm1' (m1) belongs to fragment run 'a-checks' that has no PASS on the latest run of 'a'");
+  const older = runOfSource({ validationSource: { workerId: "a", runId: 1, invocationId: "inv-old" } });
+  assert.deepEqual(select([a, m, older]).blockers.map((b) => b.reason), ["fragment-member-not-passed"]);
+});
+
+test("fragment member: skipped without a second blocker when its source is blocked", () => {
+  const out = select([impl("a", { node: "api", status: "running" }), memberOf("m1"), runOfSource()]);
+  assert.deepEqual(out.blockers.map((b) => b.reason), ["running"]);
+});
+
+test("fragment member: goes after its source and after a member it builds on", () => {
+  const a = { ...noGate, acceptedRuns: [{ runId: 2, invocationId: "inv-a", by: "planner" }] };
+  const nested = runOfSource({ id: "r2", fragmentRun: "r1", validates: "m1",
+    validationSource: { workerId: "m1", runId: 2, invocationId: "inv-m1" } });
+  const out = select([memberOf("m2", { fragmentRun: "r2" }), memberOf("m1"), impl("z", { node: "api",
+    acceptedRuns: [{ runId: 2, invocationId: "inv-z", by: "planner" }], ...changed("other/y") }),
+    a, runOfSource(), nested]);
+  assert.deepEqual(ids(out), ["z", "a", "m1", "m2"]);
+});
+
+test("fragment scope: only the source and the members of the run and its nested runs", () => {
+  const a = apiWith();
+  const nested = runOfSource({ id: "r2", fragmentRun: "r1", validates: "m1" });
+  const other = memberOf("x1", { fragmentRun: "r9" });
+  const workers = [a, memberOf("m1"), memberOf("m2", { fragmentRun: "r2" }), other, impl("z", { node: "api" }),
+    runOfSource({ verdict: null, status: "running" }), nested];
+  const out = integrationSelection(workers, fragGraph, { repoFragments, scope: "r1" });
+  assert.deepEqual([ids(out), out.blockers], [["a", "m1", "m2"], []]);
+  const busy = integrationSelection([a, memberOf("m1", { status: "running" }), memberOf("m2", { status: "failed" }),
+    runOfSource()], fragGraph, { repoFragments, scope: "r1" });
+  assert.deepEqual(busy.blockers.map((b) => b.reason), ["running", "not-completed"]);
+});
+
+test("prepareIntegrationWorkspace: a fragment branch based on the source head merges after the source", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "line-repos-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, "app");
+  fs.mkdirSync(repo);
+  git(repo, "init", "-q", "-b", "main");
+  git(repo, "commit", "--allow-empty", "-qm", "init");
+  const sourceHead = featureBranch(repo, "feat/src", "src.txt");
+  git(repo, "branch", "feat/frag", sourceHead);
+  const wt = `${repo}-wt-frag`;
+  git(repo, "worktree", "add", "-q", wt, "feat/frag");
+  fs.writeFileSync(path.join(wt, "frag.txt"), "frag");
+  git(wt, "add", ".");
+  git(wt, "commit", "-qm", "frag");
+  const source = { ...noGate, id: "src", name: "src", repo: "app", branch: "feat/src",
+    acceptedRuns: [{ runId: 2, invocationId: "inv-a", by: "planner" }] };
+  const member = memberOf("frag", { name: "frag", repo: "app", branch: "feat/frag" });
+  const selected = select([member, source, runOfSource({ validates: "src",
+    validationSource: { workerId: "src", runId: 2, invocationId: "inv-a" } })]);
+  assert.deepEqual(selected.included.map((w) => w.branch), ["feat/src", "feat/frag"]);
+  const entries = selected.included.map((w) => ({ workerId: w.id, name: w.name, repo: w.repo, branch: w.branch }));
+  const out = prepareIntegrationWorkspace({ repos: [{ name: "app", path: repo, url: null }], entries,
+    root: path.join(root, "int"), branch: "integration/f", run, path });
+  assert.equal(out.ok, true, out.error);
+  assert.deepEqual(out.repos[0].branches.map((b) => b.branch), ["feat/src", "feat/frag"]);
+  const worktree = out.repos[0].worktreePath;
+  for (const b of out.repos[0].branches) assert.equal(run(worktree, ["merge", "--no-edit", b.sha]).status, 0);
+  assert.ok(fs.existsSync(path.join(worktree, "src.txt")) && fs.existsSync(path.join(worktree, "frag.txt")));
+});

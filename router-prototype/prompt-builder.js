@@ -270,6 +270,9 @@ function gateLines(graph, scope = null) {
     if (type && type.runner === "script" && node.required === true) {
       lines.push(`Before integration, node '${id}' must PASS on the latest run of every instance of: ${(node.checks || []).join(", ")}.`);
     }
+    if (type && type.runner === "fragment" && !node.fragment) {
+      lines.push(`Before integration, node '${id}' must PASS on the latest run of every instance of ${(node.checks || []).join(", ")} whose change set touches a detected fragment.`);
+    }
   }
   for (const [id, node] of Object.entries(resolved.nodes)) {
     if (Array.isArray(node.after) && node.after.length) {

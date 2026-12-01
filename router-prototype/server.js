@@ -63,7 +63,7 @@ const { recordedPlannerRequest, sourceIdentity, plannerRequest, interactionRepor
 const { scopeFields, scopeSummary } = require("./scope-fields");
 const { render: renderTemplate } = require("./template");
 const { REPO_NAME, sanitizeRepoName, repoNameFromUrl, repoIdentity, adoptLegacyWorkdir,
-  integrationSelection, afterGate, requiredChecksOf, latestCheckRun, checkState, prepareIntegrationWorkspace } = require("./line-repos");
+  integrationSelection, closedFragmentGates, afterGate, requiredChecksOf, latestCheckRun, checkState, prepareIntegrationWorkspace } = require("./line-repos");
 const { loadTranscript } = require("./transcript-history");
 const { previewForLine } = require("./preview-instructions");
 const { validateShowcase, checkedFile, publicEvidence, evidenceRole } = require("./evidence");
@@ -2108,8 +2108,14 @@ function runInteraction(line, { callerNode, callerWorker, name, rawBody }) {
     saveLine(line);
     const unpassed = requiredChecksOf(line.graph, target).filter((nodeId) =>
       checkState(latestCheckRun([...line.workers.values()], nodeId, target)) !== "pass");
-    const warning = unpassed.length
-      ? `required checks without a PASS on the latest run: ${unpassed.map((n) => `'${n}'`).join(", ")}; integration stays blocked` : undefined;
+    const warnings = [];
+    if (unpassed.length) {
+      warnings.push(`required checks without a PASS on the latest run: ${unpassed.map((n) => `'${n}'`).join(", ")}; integration stays blocked`);
+    }
+    for (const gate of closedFragmentGates(line.workers.values(), line.graph, line.repoFragments, target)) {
+      warnings.push(`fragment node '${gate.node}' has no PASS on the latest run (fragments: ${gate.names}); integration stays blocked`);
+    }
+    const warning = warnings.length ? warnings.join("; ") : undefined;
     return reply(200, { accepted: true, instance: target.id, runId, ...(warning ? { warning } : {}) });
   }
   if (interaction.effect !== "create") {
@@ -2288,7 +2294,8 @@ function createIntegration(line, nodeId, fields) {
   }
   // The call is the planner's acceptance: every implementor must have
   // accepted work for its latest run. Nothing may still be in flight.
-  const selection = integrationSelection(line.workers.values(), line.graph);
+  const selection = integrationSelection(line.workers.values(), line.graph,
+    { repoFragments: line.repoFragments, scope: fields.fragmentRun || null });
   if (selection.blockers.length) {
     return fail(409, "not all implementor work is accepted: "
       + selection.blockers.map((b) => b.text).join("; "),
@@ -2305,7 +2312,9 @@ function createIntegration(line, nodeId, fields) {
   // The workdir holds one worktree per repository: <root>/<repo>.
   const root = path.join(LINES_DIR, "worktrees", line.id,
     sanitizeName(name) + "-" + id.slice(0, 8));
-  const branch = `integration/${sanitizeName(name)}-${id.slice(0, 8)}`;
+  const branch = fields.fragmentRun
+    ? `integration/fragint-${String(fields.fragmentRun).slice(0, 8)}-${id.slice(0, 8)}`
+    : `integration/${sanitizeName(name)}-${id.slice(0, 8)}`;
   fs.mkdirSync(root, { recursive: true });
   const prepared = prepareIntegrationWorkspace({ repos: repoList(line), entries, root, branch, path,
     run: (cwd, args) => {

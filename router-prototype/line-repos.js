@@ -6,6 +6,7 @@
 // on exactly one of them. Only the integration validator spans repositories.
 
 const { scopedGraph } = require("./graph-scope");
+const { applicableFragments } = require("./repo-fragments");
 
 const REPO_NAME = /^[a-z0-9-]{1,64}$/;
 
@@ -71,12 +72,22 @@ const BLOCKER_TEXT = {
   "awaiting-criteria": "has no validation decision for its latest run",
   "verdict-fail": "has VERDICT: FAIL for its latest run",
   "verdict-missing": "has a validation without a VERDICT line for its latest run",
+  "fragment-member-not-passed": "belongs to a fragment run that has no PASS on the latest run of its source",
 };
 const requiredCheckText = (reason, node) => ({
   "required-check-missing": `has no PASS from required check '${node}' on its latest run`,
   "required-check-running": `has required check '${node}' still running on its latest run`,
   "required-check-fail": `has required check '${node}' without a PASS on its latest run`,
 })[reason];
+// The fragment texts need the slot node and the fragment names.
+const fragmentCheckText = (reason, node, names) => ({
+  "fragment-check-missing": `has no PASS from fragment node '${node}' on its latest run (fragments: ${names})`,
+  "fragment-check-running": `has fragment node '${node}' still running on its latest run (fragments: ${names})`,
+  "fragment-check-fail": `has no PASS from fragment node '${node}' on its latest run (fragments: ${names})`,
+})[reason];
+for (const reason of ["fragment-check-missing", "fragment-check-running", "fragment-check-fail"]) {
+  BLOCKER_TEXT[reason] = fragmentCheckText(reason, "<node>", "<names>");
+}
 for (const reason of ["required-check-missing", "required-check-running", "required-check-fail"]) {
   BLOCKER_TEXT[reason] = requiredCheckText(reason, "<node>");
 }
@@ -122,6 +133,65 @@ function afterGate(workers, graph, targetNodeId, sourceWorker) {
   return { ok: pending.length === 0, pending, passed };
 }
 
+// The fragment slot nodes of the line graph: type runner "fragment", not a node inside a fragment.
+function slotNodesOf(graph, impl) {
+  if (!graph || !graph.nodes || !graph.types || typeof impl.node !== "string") return [];
+  return Object.entries(graph.nodes)
+    .filter(([, n]) => !n.fragment && graph.types[n.type] && graph.types[n.type].runner === "fragment"
+      && (n.checks || []).includes(impl.node))
+    .map(([id]) => id);
+}
+
+// The slots that block an implementor: [{ node, state, names }]. A slot is open when no fragment
+// applies to the changed files of the latest run. Missing file lists close the gate when the
+// repository has fragments. state is "missing", "running" or "fail".
+function closedFragmentGates(workers, graph, repoFragments, impl) {
+  const slots = slotNodesOf(graph, impl);
+  const snapshot = (repoFragments || {})[impl.repo];
+  if (!slots.length || !snapshot || !Array.isArray(snapshot.fragments) || !snapshot.fragments.length) return [];
+  const files = impl.changeset && Array.isArray(impl.changeset.files) ? impl.changeset.files : null;
+  const applicable = files ? applicableFragments(snapshot, files) : snapshot.fragments;
+  if (!applicable.length) return [];
+  const names = applicable.map((f) => f.name).join(", ");
+  const all = [...workers];
+  const gates = [];
+  for (const node of slots) {
+    const state = files ? checkState(latestCheckRun(all, node, impl)) : "missing";
+    if (state !== "pass") gates.push({ node, state, names });
+  }
+  return gates;
+}
+
+// The run worker of a member and the chain of runs up to the top run, or null when a run is missing.
+function runChainOf(byId, member) {
+  const chain = [];
+  let id = member.fragmentRun;
+  while (id) {
+    const run = byId.get(id);
+    if (!run || chain.length > 32) return null;
+    chain.push(run);
+    id = run.fragmentRun;
+  }
+  return chain;
+}
+
+// Order: a member goes after its source and after every included member it builds on.
+// The other workers keep their order.
+function orderIncluded(included, byId) {
+  const members = included.filter((w) => w.fragmentRun);
+  const ordered = included.filter((w) => !w.fragmentRun);
+  const dependsOn = (m) => (runChainOf(byId, m) || []).map((r) => r.validates).filter((id) => id && id !== m.id);
+  let pending = members;
+  while (pending.length) {
+    const ready = pending.filter((m) => dependsOn(m).every((id) =>
+      ordered.some((w) => w.id === id) || !included.some((w) => w.id === id)));
+    if (!ready.length) { ordered.push(...pending); break; }
+    ordered.push(...ready);
+    pending = pending.filter((m) => !ready.includes(m));
+  }
+  return ordered;
+}
+
 // Decide which implementors enter an integration. The planner's call to
 // start an integration is its acceptance of the validated work. Every
 // implementor must have accepted work for its latest completed run: a
@@ -131,8 +201,13 @@ function afterGate(workers, graph, targetNodeId, sourceWorker) {
 // An instance needs acceptance when its node has workspace "own-worktree"
 // (graph = line.graph). A worker without a node falls back to the role test.
 // A run is accepted by: an acceptedRuns entry, or a PASS from a checker.
-function integrationSelection(workers, graph = null) {
+// A fragment slot that checks the node must also PASS on the latest run when a fragment applies.
+// A fragment member enters from a passed, current run after its source (see the line scope below).
+// scope = the id of a fragment run: select the source of the run and the members of the run
+// and its nested runs, without the line gates.
+function integrationSelection(workers, graph = null, { repoFragments = {}, scope = null } = {}) {
   const all = [...workers];
+  const byId = new Map(all.map((w) => [w.id, w]));
   const needsAcceptance = (w) => {
     if (w.kind === "integration") return false;
     const node = graph && graph.nodes && typeof w.node === "string"
@@ -144,22 +219,43 @@ function integrationSelection(workers, graph = null) {
   const implementors = all.filter(needsAcceptance);
   const included = [];
   const blockers = [];
-  const block = (w, reason, checkNode = null) => blockers.push({ workerId: w.id, name: w.name, reason,
+  const block = (w, reason, checkNode = null, names = "") => blockers.push({ workerId: w.id, name: w.name, reason,
     ...(checkNode ? { checkNode } : {}),
-    text: `implementor '${w.name}' (${w.id}) ${checkNode ? requiredCheckText(reason, checkNode) : BLOCKER_TEXT[reason]}` });
+    text: `implementor '${w.name}' (${w.id}) ${checkNode
+      ? (reason.startsWith("fragment-") ? fragmentCheckText(reason, checkNode, names) : requiredCheckText(reason, checkNode))
+      : BLOCKER_TEXT[reason]}` });
+
+  if (scope) {
+    const run = byId.get(scope);
+    const belongs = (w) => { const chain = runChainOf(byId, w); return !!chain && chain.some((r) => r.id === scope); };
+    const source = run ? byId.get(run.validates) : null;
+    for (const w of [source, ...implementors.filter((x) => x.fragmentRun && x !== source && belongs(x))]) {
+      if (!w) continue;
+      if (w.status === "running" || w.child) block(w, "running");
+      else if (w.status !== "completed") block(w, "not-completed");
+      else included.push(w);
+    }
+    return { included: orderIncluded(included, byId), blockers };
+  }
+
   // A required script check needs a PASS on the latest run. Accept and other validators do not bypass it.
-  // Returns true when the implementor is included.
+  // A fragment slot gate does the same. Returns true when the implementor is included.
   const include = (impl) => {
     for (const nodeId of requiredChecksOf(graph, impl)) {
       const state = checkState(latestCheckRun(all, nodeId, impl));
       if (state !== "pass") { block(impl, `required-check-${state}`, nodeId); return; }
     }
+    const gate = closedFragmentGates(all, graph, repoFragments, impl)[0];
+    if (gate) { block(impl, `fragment-check-${gate.state}`, gate.node, gate.names); return; }
     included.push(impl);
   };
-  for (const impl of implementors) {
+  for (const impl of implementors.filter((w) => !w.fragmentRun)) {
     if (impl.status === "running" || impl.child) { block(impl, "running"); continue; }
     if (impl.status !== "completed") { block(impl, "not-completed"); continue; }
-    const validators = all.filter((v) => v.role === "validator" && v.validates === impl.id);
+    // A slot run is no acceptance and no validation: only the fragment gate reads it.
+    const slots = slotNodesOf(graph, impl);
+    const validators = all.filter((v) => v.role === "validator" && v.validates === impl.id
+      && !slots.includes(v.node));
     if (validators.some((v) => v.status === "running")) { block(impl, "validation-running"); continue; }
     const current = (src) => src && src.runId === impl.runGeneration
       && src.invocationId === impl.lastCompletedInvocationId;
@@ -169,7 +265,39 @@ function integrationSelection(workers, graph = null) {
     if (latest.status === "completed" && latest.verdict === "pass") { include(impl); continue; }
     block(impl, latest.status === "completed" && latest.verdict === "fail" ? "verdict-fail" : "verdict-missing");
   }
-  return { included, blockers };
+
+  // Fragment members: only from a passed, current run, and only when the source is included.
+  const decided = new Map();
+  const decide = (m) => {
+    if (decided.has(m.id)) return decided.get(m.id);
+    decided.set(m.id, "skip");
+    const chain = runChainOf(byId, m);
+    let result = "skip";
+    if (chain && !chain.some((r) => r.superseded === true)) {
+      const top = chain[chain.length - 1];
+      const src = byId.get(chain[0].validates);
+      if (src && src.fragmentRun && decide(src) !== "include") return "skip";
+      if (src && !src.fragmentRun && !included.includes(src)) return "skip";
+      const source = byId.get(top.validates);
+      const vs = top.validationSource;
+      const passed = source && vs && vs.runId === source.runGeneration
+        && vs.invocationId === source.lastCompletedInvocationId
+        && top.status === "completed" && top.verdict === "pass" && m.status === "completed";
+      result = passed ? "include" : "block";
+    } else if (!chain) result = "block";
+    decided.set(m.id, result);
+    if (result === "include") included.push(m);
+    if (result === "block") {
+      const top = chain ? chain[chain.length - 1] : null;
+      const sourceWorker = top ? byId.get(top.validates) : null;
+      blockers.push({ workerId: m.id, name: m.name, reason: "fragment-member-not-passed",
+        text: `fragment implementor '${m.name}' (${m.id}) belongs to fragment run '${top ? top.name : m.fragmentRun}' `
+          + `that has no PASS on the latest run of '${sourceWorker ? sourceWorker.name : (top && top.validates) || "?"}'` });
+    }
+    return result;
+  };
+  for (const m of implementors.filter((w) => w.fragmentRun)) decide(m);
+  return { included: orderIncluded(included, byId), blockers };
 }
 
 // Parse `git ls-remote --symref origin HEAD` output into a branch name.
@@ -242,7 +370,7 @@ module.exports = {
   uniqueRepoName,
   repoIdentity,
   adoptLegacyWorkdir,
-  integrationSelection, afterGate, requiredChecksOf, latestCheckRun, checkState,
+  integrationSelection, closedFragmentGates, afterGate, requiredChecksOf, latestCheckRun, checkState,
   defaultBranchFrom,
   prepareIntegrationWorkspace,
 };
