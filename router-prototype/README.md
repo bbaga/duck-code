@@ -246,7 +246,146 @@ run settings `harness`, `model`, `effort`, `timeLimit`, `maxContext`, plus
 
 A repository can hold pipeline fragments: files named `.duck/pipeline.yaml`, at
 the root or in any folder. The folder of the `.duck` folder is the scope of the
-fragment.
+fragment. The router reads only these files from a repository. A fragment adds
+work to a line: it runs when a change set touches its scope.
+
+#### File format
+
+A fragment file is a pipeline file with `entry` instead of `start`.
+
+| Key | Meaning |
+|---|---|
+| `name` | Required. 1 to 40 characters of `a-z`, `0-9` and `-` (`^[a-z0-9][a-z0-9-]{0,39}$`). It is unique in a repository. |
+| `description` | Optional text. |
+| `defaults` | Optional. Only `prompt` is allowed. The router checks it (R7). It does not add the text to the prompts of the expanded nodes. |
+| `entry` | Required. A non-empty list of node ids. The run starts these nodes. |
+| `nodes` | Required. 1 to 30 nodes. An id has at most 20 characters. |
+| `edges` | Optional. Same format as in a pipeline file. |
+
+A node has the keys of a pipeline node (`type`, `harness`, `model`, `effort`,
+`timeLimit`, `maxContext`, `prompt`, `fields`, `checks`, `maxRounds`,
+`scripts`, `required`, ...). It has one more key:
+
+- `inputs` is a mapping of caller fields. The router uses them when it starts
+  the node. Each value is a string of at most 8000 characters. An entry node
+  needs a value for each required field of its type, as the planner call
+  would. `source`, `repo`, `name`, `base` and `members` are set by the router.
+  They are not allowed in `inputs`.
+
+Two things are special:
+
+- `parent` is a pseudo node. It is the boundary of the fragment. Do not define
+  it in `nodes`. `x -> parent: report` sends the result of `x` out of the
+  fragment. `from` cannot be `parent`.
+- `checks: [parent]` on a checker node means: the checker checks the change
+  set that came in (the source of the run). The checker then needs no
+  implementor in the fragment.
+
+A script `cwd` is relative to the scope of the fragment. The router makes it a
+path from the repository root. A script without `cwd` runs in the scope.
+
+Example 1: an implementor, a checker and a script check.
+
+```yaml
+name: web-api
+description: Docs update and checks for the web app.
+entry: [docs, lint]
+nodes:
+  docs: { type: backend-implementor, model: sonnet, inputs: { task: "Update apps/web/docs/api.md for each changed HTTP route. Commit the change." } }
+  docs-check: { type: backend-validator, checks: [docs], maxRounds: 2, inputs: { criteria: "Check that apps/web/docs/api.md lists every route." } }
+  lint: { type: script-check, checks: [parent], required: true, scripts: [ { name: eslint, run: npx eslint ., cwd: . } ] }
+edges:
+  - docs -> docs-check: handoff
+  - docs-check -> docs: rework
+  - docs-check -> parent: report
+  - docs -> parent: report
+  - lint -> parent: report
+```
+
+Example 2: a fragment with a fragment planner.
+
+```yaml
+name: web-coordinated
+entry: [lead]
+nodes:
+  lead: { type: planner, inputs: { task: "Plan the docs work for the change set. Conclude with PASS when the docs are complete." } }
+  impl: { type: frontend-implementor }
+  val:  { type: frontend-validator, checks: [impl] }
+edges:
+  - lead -> impl: start, feedback, accept
+  - impl -> lead: report
+  - lead -> val: start
+  - val -> lead: report
+  - lead -> parent: conclude
+```
+
+#### Rules F0 to F9
+
+The router checks each file. A file that breaks a rule is a problem (`rule`,
+`file`, `message`) in the snapshot. The router ignores the file. The other
+files still work.
+
+| Rule | Meaning |
+|---|---|
+| F0 | Detection cannot list the files of the commit, or there are more than 50 fragment files (the router reads the first 50). `file` can be empty. |
+| F1 | The file is text of at most 65536 bytes, is valid YAML and is a mapping. Only the keys `name`, `description`, `defaults`, `entry`, `nodes` and `edges` are allowed. `description` is a string. A file that git cannot read is also F1. |
+| F2 | `name` is required and valid. Two files with the same name in one repository: the first file (in path order) is used. The second file is a problem. |
+| F3 | `nodes` is a mapping with 1 to 30 nodes. A node id matches the node id format, has at most 20 characters and is not `parent` or `parent-source`. |
+| F4 | The node keys and the `defaults` parse (same as a pipeline file). A prompt file is a relative path without `..`, read from the folder of the fragment file. |
+| F5 | `inputs` is a mapping. Each name is a caller field of the node type, and is not set by the router. Each value is a string of at most 8000 characters. An entry node has all its required fields. |
+| F6 | `entry` is a non-empty list of nodes of the fragment. An entry node does not have `runner: wait`. A fragment with a planner node has `entry: [<planner>]` and no other entry. |
+| F7 | The edges parse. `parent` is never the source of an edge. `conclude` is only on an edge from the planner to `parent`. An edge to `parent` uses only interactions with `effect: deliver` and `target: starter` (for example `report`, `conclude`). |
+| F8 | A fragment with a planner has exactly one edge `<planner> -> parent: conclude`. |
+| F9 | A script `cwd` is a relative path without a `..` segment. |
+
+After F1 to F9 pass, the router checks the rules R1 to R21 for the fragment. It
+checks it as a pipeline in which `parent` is the start node. Such an error keeps
+its R rule. A message that names the source says `parent (the source)`. R21
+does not apply to a fragment.
+
+A fragment can have `runner: fragment` nodes (a nested slot). The expansion
+stops at depth 3 and never expands a fragment inside itself.
+
+#### Rules R19, R20 and R21
+
+- R19: a slot node needs a non-empty `checks`. Each checked node has a type with
+  `workspace: own-worktree`. It sets only `type`, `checks`, `harness`,
+  `model`, `effort`, `maxContext` and `timeLimit`.
+- R20: a port is only allowed on a slot node, and is `pass` or `fail`. A port
+  edge uses only `complete`-triggered interactions. A plain edge and a port
+  edge cannot carry the same interaction to the same target.
+- R21: a normal pipeline does not use `parent`. The node id `parent`, the
+  internal type `fragment-parent` and an edge to or from `parent` are
+  errors. Only a fragment file uses them.
+
+#### The slot node
+
+A line pipeline uses fragments through a slot node. Its type is `repo-fragment`
+(`runner: fragment`, `workspace: source`, `outcome: verdict`). No agent runs.
+
+```yaml
+nodes:
+  fragments: { type: repo-fragment, checks: [backend-impl], model: sonnet }
+edges:
+  - backend-impl -> fragments: handoff
+  - fragments.pass -> planner: report
+  - fragments.fail -> planner: report
+  - fragments.fail -> backend-impl: rework
+```
+
+- The slot checks the nodes in `checks`. When a change set of one of them
+  gets a handoff, a run of the slot starts.
+- `fragments.pass` and `fragments.fail` are ports. A port edge carries its
+  interactions only when the run ends with that verdict. `pass` matches the
+  outcome `pass`. `fail` matches every other outcome. A plain edge carries
+  its interactions for every outcome.
+- The slot sets `harness`, `model`, `effort`, `maxContext` and `timeLimit`
+  for its fragments (see "Settings inheritance"). The slot has no phase and
+  no settings of its own. A slot does not count against the worker cap.
+- A slot node can be inside a fragment (a nested slot). It runs the nested
+  fragments of its own run.
+
+#### Detection and snapshot
 
 - The router detects the fragments one time for each repository of a line. It
   does this when the repository is registered, or at start for an old line
@@ -258,11 +397,171 @@ fragment.
   has no commit and one problem with rule `F0`.
 - The fragments are expanded into the graph of the line below each
   `repo-fragment` slot node. The planner prompt lists the fragments.
+- An expanded node has the id `<slot>--<repo>--<fragment>--<node>` (a long id
+  becomes `<slot>--f<hash>--<node>`). Its `fragment` key holds the scope, the
+  slot, the repository, the name, the original id, the depth and `entry`.
+  `graph.fragmentGroups` lists one group for each expanded fragment. The router
+  builds the expansion again when the graph or the snapshot changes. A
+  fragment whose ids are not valid or already used is skipped.
+- A `checks: [parent]` becomes the `checks` of the slot.
+
+#### Settings inheritance
+
+The settings `harness`, `model`, `effort`, `maxContext` and `timeLimit` of a
+fragment node come from the first layer that sets the key:
+
+1. The Line tab settings of the node (`line.nodeSettings`).
+2. The keys of the fragment node.
+3. The settings of the slot: the Line tab entry of the slot, then the keys of
+   the slot node. For a nested slot, then the layers of the slot above.
+4. The defaults (code, environment and phase defaults, as for any node).
+
+- The harness and the model go together: a model id belongs to one harness. A
+  model from a layer below the layer that sets the harness is ignored.
+- The effective settings of a fragment node show the layer of each key that
+  did not come from the Line tab: `fragment`, `parent` or `default`.
+- A script node takes only `timeLimit` (default 1800 seconds). A slot takes
+  `harness`, `model`, `effort`, `maxContext` and `timeLimit`, to give them to its
+  fragments.
+
+#### The runtime
+
+- A run of a slot is a worker without a process: the run worker. It has
+  `runner: fragment` and is created when the checked implementor reaches the
+  slot. There is one run for each slot and source. A new run of the same slot
+  and source supersedes the running one: the old run is `superseded`, its
+  members stop, and it never completes.
+- The run reads the snapshot of the repository of the source. A fragment is
+  applicable when at least one file of the change set of the source starts with
+  the scope of the fragment. The run starts the entry nodes of each applicable
+  fragment. A change set with no applicable fragment gives a PASS at once.
+- A run keeps one state for each fragment (`running`, `pass` or `fail`), its
+  members, its results and a reason for a failure. A fragment that has no entry
+  nodes fails.
+- A member is a worker that the run (or the planner of the fragment) started.
+  It has these fields: `fragmentRun` (the run id), `fragmentScope`,
+  `fragmentEntry` (the entry node), `fragmentNode` (the node id in the file) and
+  `startedBy`. The fields are saved and restored. A worker that a member
+  creates gets the fields from the member.
+- The entry nodes start by workspace:
+  - `own-worktree` (an implementor): a new worker based on the head of the
+    source. Its task starts with a text about the source, the head and the
+    fragment. Its name is `<source>-<fragment>-<node>`.
+  - `source` (a checker or a script check): a checker of the source, or of
+    the member that the node checks. If no such member exists, the fragment
+    fails. The checker gets the report of the source. Its result goes to the run.
+  - `coordinator` (a planner): the fragment planner (see below).
+  - `integration`: an integration worker of the run.
+- When the worker cap is reached, the run keeps the member in `pendingMembers`.
+  It starts them in order when a worker ends. A member of type `integration`
+  does not wait for the cap.
+- The starter of a member is the worker with its id in `startedBy`: the run
+  worker, or the fragment planner. Every other worker has the line planner as
+  its starter. The report, rework and wake texts of a member go to its starter.
+  The line planner never gets the text of a member. If the starter does not
+  exist, the line planner gets the text and the router logs a warning.
+- A fragment without a planner ends when each entry has a final result. It
+  passes when each final result has the outcome `done` or `pass`. A member that
+  ends (`failed`, `timeout`, `stopped`) with no final result fails its
+  fragment. A fragment with a planner ends with `conclude` only.
+- The run ends when no fragment runs and no member waits. Its verdict is `pass`
+  when every fragment passed, else `fail`. Then the run worker has the text
+  `FRAGMENT REPORT - slot '<slot>' for '<source>' (head <sha>)`. It has one block for each fragment:
+  the line `Fragment '<name>' (<file>, scope '<scope>'): PASS|FAIL`, one line for
+  each member (node, name, status, verdict, rework rounds, branch and head),
+  the last 4000 characters of each result, and `Reason:` for a failure. The
+  last line is `VERDICT: PASS` or `VERDICT: FAIL`.
+- The report goes through the normal path of a checker: the port filter, and
+  the `report`, `rework`, `handoff` and `arrive` edges of the slot apply.
+- A request to stop the run worker (`POST /api/protocol/workers/<id>/stop`)
+  stops each member and the pending list. The starter of the run gets `FRAGMENT RUN STOPPED`.
+- After a router restart, no member has a process. A running run goes on. A
+  fragment with a member that has no final result fails with the reason "the
+  router restarted while the member ran". A fragment with a planner resumes the
+  planner instead. The run saves the pending members and restarts them.
+
+#### The fragment planner
+
+A fragment with a node of type `planner` (rule F6) has a fragment planner.
+
+- It starts in its own folder `<workdir>/fragments/<run>/<node>`. The folder is
+  a new git repository. The planner coordinates and does not change the code of
+  the repository. The router deletes the folder when the planner worker is
+  deleted. Only a folder in `<workdir>/fragments` is deleted.
+- Its prompt is the preamble `FRAGMENT PLANNER. You coordinate one repository
+  fragment. ...`, then the prompt of its node type. The task is the context
+  (fragment, source, branch, head, changed files and the source report), then
+  the `inputs.task` of the node. No plan approval applies to it. Its prompt has
+  the calls of the edges of its fragment only. It has no list of repository
+  fragments.
+- It makes calls on its own path:
+  `POST /api/protocol/lines/<line>/instances/<instance>/interactions/<name>`.
+  The body is a JSON object `{ to?, ...fields }` like a call of the line
+  planner. The `<instance>` is the id of the planner worker.
+- Checks and answers of a call:
+
+  | Answer | Cause |
+  |---|---|
+  | 404 | No such line, instance, interaction or node. |
+  | 405 | The interaction is `complete`-triggered: the router performs it. |
+  | 400 | The body is not a JSON object, or a field is missing or invalid. |
+  | 403 | The caller is not a running fragment planner of the line. Or the node or instance is outside the fragment of the caller. Or the code is `NO_EDGE`: no edge of the fragment allows the call (the answer lists the allowed calls). |
+  | 409 | `conclude` while a member still runs (the answer lists them). |
+  | 201 | A `create` call started an instance. |
+  | 202 | A `deliver` call was queued. |
+  | 200 | An `accept` call, or `conclude`. |
+
+- A `create` call uses the repository and the head of the source of the run as
+  the default `repo` and `base`. The new worker becomes a member in the same
+  step, so its end is known to the fragment.
+- `conclude` has the fields `verdict` (`pass` or `fail`) and `summary`. It ends
+  the fragment with that verdict. The `summary` is added to the report.
+- The wake queue: a text for the planner (a report, a failure) cannot go in
+  while the planner runs. The router keeps it in `pendingWakes` of the worker
+  and sends all texts as one message at the end of the turn of the planner.
+  The queue is saved and restored.
+- If the planner ends without `conclude`, the fragment fails with the reason
+  "the fragment planner ended <status> without conclude".
+- After a router restart the planner gets one new turn in its session. The
+  text is `ROUTER RESTARTED` with the list of the members that stopped and the
+  queued texts. The planner can continue the members with feedback, start new
+  members, or conclude. A planner without a session cannot go on: the fragment
+  fails.
+
+#### Integration
+
+- A fragment check is a gate. For each slot S whose `checks` has the node of an
+  implementor I: when a fragment applies to the latest change set of I, I needs
+  a PASS of S on its latest run. The blocker reasons are `fragment-check-missing`,
+  `fragment-check-running` and `fragment-check-fail`. `accept` and the PASS of
+  other validators do not bypass it. A checker member never counts as
+  acceptance of the work.
+- An implementor of a fragment (a member) enters the line integration when its
+  run is not superseded, it validates the latest run of its source, and it has
+  PASS. The router skips it when its run is superseded. Else the blocker is
+  `fragment-member-not-passed`. A member merges after its source.
+- An integration node of a fragment merges only the source and the
+  implementors of its own run. Its branch is `integration/fragint-<run>-<id>`.
+- When the gate is closed, the answer of `accept` has a `warning` that names
+  the slot.
+- The planner prompt has this line in `## Gates`: "Before integration, node
+  '<S>' must PASS on the latest run of every instance of <checks> whose change
+  set touches a detected fragment."
+
+#### API
+
 - `GET /api/protocol/lines/:id/fragments` answers `{ used, repos, groups }`.
-  `used` is true when the pipeline has a slot node. The repos routes add
-  `fragments` (`commit`, `fragments`, `problems`) to each repo item.
-- A call to an interaction that names an expanded node, or an instance of one,
-  answers 400: use the slot node.
+  `used` is true when the pipeline has a slot node. `repos` is the snapshot
+  of each repository. `groups` is `graph.fragmentGroups`.
+- `GET /api/protocol/lines/:id/repos` lists the repositories. `POST` with
+  `{ name?, url }` registers one (201 `{ name, path, fragments }`). Each repo
+  item has `fragments` (`commit`, `fragments`, `problems`). The registration
+  detects the fragments and builds the graph again.
+- The dashboard state of a run worker has `fragments`: the state of each
+  fragment, without the full text of its results.
+- A call of the line planner to an interaction that names an expanded node,
+  or an instance of one (in `to`, `instance` or `source`), answers 400:
+  `node '<id>' is part of a repository fragment; use the slot node`.
 
 ### Node type: `NODE.md`
 
@@ -394,7 +693,8 @@ The router reads three folders, highest priority first. Each can hold
   listed under `problems`. The other files still work.
 - The catalog is read at boot and again after each write through the pipelines
   API. After you edit a file on disk by hand, restart the router.
-- A `.duck/` folder inside a project repository is not read.
+- The router reads only the files `**/.duck/pipeline.yaml` of the repositories of a
+  line, as fragments. See [Repository fragments](#repository-fragments).
 
 ### Templates
 
@@ -544,6 +844,7 @@ when the pipelines API saves or validates it. Each error has a `rule` and a
 | R17 | The type chain of the start node starts at `planner`. No other node has a type whose root is `planner`. |
 | R19 | A node whose type has `runner: fragment` has a non-empty `checks`; each checked node has a type with `workspace: own-worktree`. It sets only `type`, `checks`, `harness`, `model`, `effort`, `maxContext` and `timeLimit`. |
 | R20 | A port (`<id>.pass` or `<id>.fail`) is allowed only on a node whose type has `runner: fragment`. A port edge uses only `complete`-triggered interactions. A plain edge and a port edge cannot carry the same interaction to the same target. |
+| R21 | A normal pipeline does not use the fragment boundary. The node id `parent`, the internal type `fragment-parent` and an edge to or from `parent` are errors. Only a repository fragment uses them. |
 
 Two more error codes can appear: `LOAD` (the text, a node type, an interaction
 or a prompt file does not parse or load) and `NAME` (the name is not allowed,

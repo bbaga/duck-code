@@ -476,8 +476,9 @@ reuse a built-in name; it uses `extends` to build on one instead.
 Each layer can have three folders: `node-types/`, `interactions/` and
 `pipelines/`.
 
-A `.duck/` folder inside a project repository is not read in v1. A line can
-have several repositories, and two of them could define the same name.
+The router reads only the files `**/.duck/pipeline.yaml` of the repositories
+of a line, as fragments. It reads no other file of a `.duck/` folder. See
+"Repository fragments" below.
 
 ## Validation rules for a pipeline
 
@@ -521,6 +522,29 @@ and the offending node, edge or field.
 14. R17: the type chain of the start node starts at `planner`, and no other
     node has a type whose root is `planner`. Only the planner is mandatory:
     implementors, checkers and the integration node are optional.
+15. R19: a node whose type has `runner: fragment` (a slot node) has a
+    non-empty `checks`. Each checked node has an `own-worktree` type. It sets
+    only `type`, `checks`, `harness`, `model`, `effort`, `maxContext` and
+    `timeLimit`.
+16. R20: a port (`<id>.pass` or `<id>.fail`) is allowed only on a slot node.
+    A port edge uses only `complete`-triggered interactions. A plain edge and
+    a port edge cannot carry the same interaction to the same target.
+17. R21: a normal pipeline does not use the node id `parent`, the type
+    `fragment-parent` or an edge to or from `parent`. Only a repository
+    fragment uses them.
+
+## Repository fragments
+
+A project repository can add pipeline work through `.duck/pipeline.yaml`
+files. A fragment has `entry` nodes and a pseudo node `parent`, and runs
+when a change set touches its folder. A slot node (`repo-fragment`) in the
+pipeline of the line runs the fragments. The slot has the ports `.pass` and
+`.fail`. The router detects the fragments one time for each repository and
+keeps a frozen snapshot.
+
+This document does not repeat the details. The file format, the rules F0 to
+F9, the runtime, the fragment planner, the integration gate and the API are in
+`README.md`, section "Repository fragments".
 
 ## How pipelines are drawn
 
