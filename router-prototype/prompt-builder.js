@@ -11,7 +11,7 @@ const { CHANGESET_LIMIT } = require("./changeset");
 const { pipelineCapabilities, scopeOf } = require("./line-graph");
 const { stageOf, maxRoundsOf } = require("./choreography");
 const { fragmentSummary } = require("./repo-fragments");
-const { scopedGraph } = require("./graph-scope");
+const { scopedGraph, defaultsPromptOf } = require("./graph-scope");
 
 function has(obj, key) {
   return obj !== null && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key);
@@ -26,14 +26,6 @@ const PROTOCOL_MARKER = /<!-- protocol:(?:start|end) -->\n?/g;
 
 // The task marker (see template.js) splits a type body into the role part
 // (before) and the task part (after). A prompt has at most one marker.
-
-// The defaults prompt of a node. A node of a fragment uses the defaults prompt of
-// its own fragment group (none when the fragment has none), never the line one.
-function defaultsPromptOf(resolved, node) {
-  if (!node.fragment) return resolved.defaults && resolved.defaults.prompt;
-  const group = (resolved.fragmentGroups || []).find((g) => g.scope === node.fragment.scope);
-  return group ? group.defaultsPrompt : undefined;
-}
 
 // Render the pieces of the prompt: the parts in order, each rendered and
 // cleaned. The marker stays in the rendered text.

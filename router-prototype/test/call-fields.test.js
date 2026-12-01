@@ -273,3 +273,48 @@ test("a pipeline without complete-create edges has no chain fields", () => {
   assert.deepEqual(chainFieldNames(r, "A"), []);
   assert.throws(() => chainFieldNames(r, "ghost"), /unknown node/);
 });
+
+// A line node A and a fragment node F. The line defaults prompt needs lineVar; the fragment one needs fragVar.
+function withFragment(groupExtra = { defaultsPrompt: "Frag {{fragVar}}" }) {
+  const r = resolved();
+  const decl = (description) => ({ description, type: "string" });
+  r.defaults = { prompt: "Line {{lineVar}}" };
+  r.nodes.A.fields = { lineVar: decl("Line."), fragVar: decl("Fragment.") };
+  r.nodes.F = {
+    type: "implementor", checks: [], fields: { lineVar: decl("Line."), fragVar: decl("Fragment.") },
+    fragment: { scope: "s1", slot: "slot", repo: "app", name: "web", node: "F", depth: 1, entry: true },
+  };
+  r.fragmentGroups = [{ scope: "s1", ...groupExtra }];
+  return r;
+}
+
+test("a fragment node requires the fields of the defaults prompt of its fragment", () => {
+  const r = withFragment();
+  const f = requiredFields(r, "start", "F");
+  assert.equal(f.fragVar.requiredBy, "fragment defaults");
+  assert.equal("lineVar" in f, false);
+});
+
+test("a line node requires the fields of the line defaults prompt, not the fragment one", () => {
+  const f = requiredFields(withFragment(), "start", "A");
+  assert.equal(f.lineVar.requiredBy, "pipeline defaults");
+  assert.equal("fragVar" in f, false);
+});
+
+test("a fragment node of a fragment without defaults requires neither field", () => {
+  const f = requiredFields(withFragment({}), "start", "F");
+  assert.equal("lineVar" in f, false);
+  assert.equal("fragVar" in f, false);
+});
+
+test("chainFieldNames for a fragment node uses the defaults of its fragment", () => {
+  const r = withFragment();
+  r.interactions.handoff = { name: "handoff", effect: "create", trigger: "complete", target: "new", fields: {}, body: "" };
+  r.edges = [{ from: "planner", to: "F", interactions: ["handoff"] }, { from: "planner", to: "A", interactions: ["handoff"] }];
+  const names = chainFieldNames(r, "planner");
+  assert.ok(names.includes("fragVar") && names.includes("lineVar"));
+  r.edges = [r.edges[0]];
+  const fragOnly = chainFieldNames(r, "planner");
+  assert.ok(fragOnly.includes("fragVar"));
+  assert.equal(fragOnly.includes("lineVar"), false);
+});
