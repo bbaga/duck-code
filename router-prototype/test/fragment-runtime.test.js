@@ -9,7 +9,7 @@ const { loadInteraction } = require("../interactions");
 const { parseFragment } = require("../repo-fragments");
 const { loadBuiltinPipeline, expandFragmentSlots } = require("../line-graph");
 const { createFragmentRuntime, serializeFragmentRun, restoreFragmentRun, serializePendingWakes,
-  restorePendingWakes } = require("../fragment-runtime");
+  restorePendingWakes, uniqueWorkerName } = require("../fragment-runtime");
 
 const ROOT = path.join(__dirname, "..");
 const read = (p) => fs.readFileSync(p, "utf8");
@@ -232,6 +232,27 @@ test("a new run supersedes the running run of the same slot and source", () => {
   assert.deepEqual(ctx.calls.completed, []);
   assert.notEqual(fresh.id, old.id);
   assert.equal(fresh.status, "running");
+});
+
+test("a second run of the same slot and source starts its members with new names", () => {
+  const ctx = setup();
+  ctx.source.trackerTicket = "T-1";
+  const old = start(ctx);
+  const fresh = start(ctx);
+  assert.equal(old.superseded, true);
+  assert.equal(fresh.status, "running");
+  assert.deepEqual(ctx.calls.own.map((c) => c.fields.name), ["impl-one-web-docs", "impl-one-web-docs-2"]);
+  const third = start(ctx);
+  assert.equal(ctx.calls.own[2].fields.name, "impl-one-web-docs-3");
+  assert.equal(third.status, "running");
+  assert.equal(fresh.superseded, true);
+});
+
+test("uniqueWorkerName: a name is not free when a worker has its branch", () => {
+  const line = { workers: new Map([["a", { name: "x" }], ["b", { name: "other", branch: "T-1/x-2" }]]) };
+  assert.equal(uniqueWorkerName(line, "y"), "y");
+  assert.equal(uniqueWorkerName(line, "x"), "x-2");
+  assert.equal(uniqueWorkerName(line, "x", (name) => `T-1/${name}`), "x-3");
 });
 
 test("stop stops members and a nested run, and clears pendingMembers", () => {

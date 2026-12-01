@@ -159,7 +159,7 @@ test.before(async () => {
   // Lines load at boot: make them with a first router, seed them, then start the router for the cases.
   await start();
   const names = { pass: "svc/a.txt", fail: "svc/b.txt", outside: "other.txt", restart: "svc/c.txt",
-    stop: "svc/d.txt", state: "svc/e.txt" };
+    stop: "svc/d.txt", state: "svc/e.txt", rerun: "svc/f.txt" };
   for (const [key, file] of Object.entries(names)) lines[key] = await makeLine(key, file);
   await stopRouter(router);
   for (const line of Object.values(lines)) seedSource(line);
@@ -239,6 +239,32 @@ test("stop of the run worker stops its members", { timeout: 60_000 }, async () =
   assert.equal((await call("POST", `/api/protocol/workers/${run.id}/stop`)).status, 202);
   await until(() => memberOf(line, "docs").status === "stopped", "the member stops");
   assert.equal(runOf(line).status, "stopped");
+});
+
+test("a second run for the same source starts its member with a new name and a new branch", { timeout: 60_000 }, async () => {
+  const line = lines.rerun;
+  setVerdict("HOLD");
+  assert.equal((await startSlot(line)).status, 201);
+  await until(() => { const m = memberOf(line, "docs"); return m && m.status === "running"; }, "the first member runs");
+  const first = memberOf(line, "docs");
+  const firstRun = runOf(line);
+  setVerdict("PASS");
+  assert.equal((await startSlot(line)).status, 201);
+  const runs = () => readLine(line).workers.filter((w) => w.runner === "fragment");
+  await until(() => runs().find((r) => r.status === "completed"), "the second run completes");
+  const [old, fresh] = [runs().find((r) => r.id === firstRun.id), runs().find((r) => r.id !== firstRun.id)];
+  assert.equal(old.superseded, true);
+  assert.equal(old.status, "stopped");
+  assert.equal(fresh.verdict, "pass");
+  const members = readLine(line).workers.filter((w) => w.fragmentNode === "docs" && !w.runner);
+  const second = members.find((m) => m.id !== first.id);
+  assert.equal(first.name, "impl-root-docs");
+  assert.equal(second.name, "impl-root-docs-2");
+  assert.notEqual(second.branch, first.branch);
+  assert.equal(second.startedBy, fresh.id);
+  await wait(300);
+  assert.equal(requestsOf(line).length, 1, "one report: the superseded run gives none");
+  assert.match(reportsOf(line)[0], /VERDICT: PASS/);
 });
 
 test("the dashboard state shows the fragments of the run and the fields of the members", { timeout: 60_000 }, async () => {

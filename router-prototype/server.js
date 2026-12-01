@@ -44,7 +44,7 @@ const { createChainRuntime, pickChainFields, serializeChain, restoreChain, resto
   chainDashboardFields } = require("./chain-runtime");
 const { starterOf, memberFieldsOf } = require("./starter-routing");
 const { createFragmentRuntime, serializeFragmentRun, restoreFragmentRun, fragmentRunView,
-  serializePendingWakes, restorePendingWakes } = require("./fragment-runtime");
+  serializePendingWakes, restorePendingWakes, uniqueWorkerName } = require("./fragment-runtime");
 const { createWaitRuntime, findWorker: findLineWorker, serializeWait, restoreWait } = require("./wait-runtime");
 const { memberStates } = require("./wait-node");
 const { describeFailure } = require("./run-failure");
@@ -1789,9 +1789,7 @@ function startFragmentPlanner(line, run, fragment, nodeId) {
     return { ok: false, error: `git init failed in the folder of the fragment planner: `
       + `${init.error ? init.error.message : preview(String(init.stderr || ""), 200)}` };
   }
-  const base = sanitizeName(`${run.validationSource.name}-${fragment.name}-${fragmentNode}`);
-  let name = base;
-  for (let n = 2; [...line.workers.values()].some((w) => w.name === name); n++) name = `${base}-${n}`;
+  const name = uniqueWorkerName(line, sanitizeName(`${run.validationSource.name}-${fragment.name}-${fragmentNode}`));
   const id = crypto.randomUUID();
   let prompt;
   let split;
