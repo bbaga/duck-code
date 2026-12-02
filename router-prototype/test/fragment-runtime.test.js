@@ -55,7 +55,7 @@ const web = parsed(WEB, "apps/web/.duck/pipeline.yaml");
 const lead = parsed(LEAD, "apps/lead/.duck/pipeline.yaml");
 
 const SOURCE = { id: "src", name: "Impl-One", runner: "claude", role: "implementor", repo: "app", branch: "feat/one",
-  worktree: "/wt/src", trackerTicket: "T-1", status: "completed",
+  worktreePath: "/wt/src", trackerTicket: "T-1", status: "completed",
   changeset: { files: [{ path: "apps/web/a.js" }, { path: "apps/lead/b.js" }] } };
 
 // A line with a slot, the expanded graph and fake deps that record every call.
@@ -311,4 +311,30 @@ test("completeRun is called one time only", () => {
   ctx.runtime.drainPending(ctx.line);
   ctx.runtime.memberEnded(ctx.line, a);
   assert.deepEqual(ctx.calls.completed, [run.id]);
+});
+
+test("a nested slot entry starts through createSourceChecker with the member fields", () => {
+  const ctx = setup();
+  ctx.line.graph.nodes["slot--app--web--lint"].type = "repo-fragment";
+  const run = start(ctx);
+  const call = ctx.calls.checker.find((c) => c.nodeId === "slot--app--web--lint");
+  assert.ok(call, "the nested slot calls createSourceChecker");
+  assert.equal(call.target, ctx.source);
+  assert.deepEqual(call.fields.memberFields, { fragmentRun: run.id, fragmentScope: "slot--app--web",
+    fragmentEntry: "slot--app--web--lint", fragmentNode: "lint", startedBy: run.id });
+  const nested = member(ctx, run.fragments.web.members[1]);
+  assert.equal(nested.startedBy, run.id);
+  assert.equal(run.fragments.web.reason, null);
+});
+
+test("a fragment without entry nodes fails at once with its reason", () => {
+  const ctx = setup();
+  for (const group of ctx.line.graph.fragmentGroups) group.entry = [];
+  const run = start(ctx);
+  assert.equal(run.fragments.web.status, "fail");
+  assert.equal(run.fragments.web.reason, "the fragment has no entry nodes");
+  assert.equal(run.status, "completed");
+  assert.equal(run.verdict, "fail");
+  assert.deepEqual(ctx.calls.completed, [run.id]);
+  assert.match(run.lastRunText, /Reason: the fragment has no entry nodes/);
 });

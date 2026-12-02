@@ -23,4 +23,14 @@ function inheritFragmentFields(from, to) {
   return to;
 }
 
-module.exports = { starterOf, FRAGMENT_FIELDS, inheritFragmentFields };
+// The member fields of a worker that have a value: they are saved, restored and shown by the dashboard.
+// "fragmentNode" belongs to the list because each member keeps its own node.
+function memberFieldsOf(worker) {
+  const out = {};
+  for (const key of [...FRAGMENT_FIELDS, "fragmentNode"]) {
+    if (typeof worker[key] === "string") out[key] = worker[key];
+  }
+  return out;
+}
+
+module.exports = { starterOf, FRAGMENT_FIELDS, inheritFragmentFields, memberFieldsOf };
