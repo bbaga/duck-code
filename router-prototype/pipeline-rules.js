@@ -1,17 +1,23 @@
 "use strict";
 
-// Pipeline rules R1-R20. Pure: no file reads. Runs every rule and returns
+// Pipeline rules R1-R21. Pure: no file reads. Runs every rule and returns
 // a list of { rule, message }. An empty list means the pipeline is good.
 
 const { placeholders, TemplateError } = require("./template");
 const { graphRelations } = require("./graph-relations");
 const { checkDeclaration, checkOptionalUse, isRouterVariable } = require("./fields");
 
+const FRAGMENT_PARENT = "parent";
+const FRAGMENT_PARENT_TYPE = "fragment-parent";
+
+// The root of the type chain; a type without a chain is its own root.
+const rootOf = (type, name) => (type && type.chain && type.chain.length ? type.chain[0] : name);
+
 function has(obj, key) {
   return obj !== null && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key);
 }
 
-function buildContext(pipeline, types, interactions) {
+function buildContext(pipeline, types, interactions, opts = {}) {
   const nodes = pipeline.nodes || {};
   const edges = (pipeline.edges || []).map((edge, index) => ({ ...edge, index }));
   const typeOf = (id) => (has(nodes, id) && has(types, nodes[id].type) ? types[nodes[id].type] : undefined);
@@ -69,7 +75,14 @@ function buildContext(pipeline, types, interactions) {
   // The stage of a node: the targets of its complete-create edges.
   const stageOf = (id) => [...new Set(handoffEdges.filter((e) => e.from === id).map((e) => e.to))];
 
+  // A repository fragment has one planner next to its boundary node 'parent'.
+  const fragment = opts.fragment === true;
+  const fragmentPlanner = fragment
+    ? Object.keys(nodes).find((id) => id !== FRAGMENT_PARENT && rootOf(typeOf(id), nodes[id].type) === "planner")
+    : undefined;
+
   return {
+    fragment, fragmentPlanner,
     types, interactions, pipeline, nodes, edges, typeOf, inter, known,
     withInteractions, createEdges, completeEdges, starters, start: pipeline.start,
     isRework, isHandoff, isArrive, handoffEdges, reworkEdges, arriveEdges, requestStarters, isWait, stageOf,
@@ -151,8 +164,10 @@ function ruleR4(c) {
   const out = [];
   const seen = reachable(c);
   // Returns null when every path from id ends at the start node, else a reason.
+  // In a fragment the planner ends its work with 'conclude', a request: it is an end like the start node.
+  const isEnd = (id) => id === c.start || (c.fragment && id === c.fragmentPlanner);
   const check = (id, onPath) => {
-    if (id === c.start) return null;
+    if (isEnd(id)) return null;
     if (onPath.includes(id)) return `the complete path loops: ${[...onPath.slice(onPath.indexOf(id)), id].join(" -> ")}`;
     const next = completeNext(c, id);
     if (next.length === 0) return `the path ends at '${id}', which has no complete-triggered interaction to a node`;
@@ -167,7 +182,7 @@ function ruleR4(c) {
     i.trigger === "complete" && i.fallback === true
     && (i.target === "starter" ? c.requestStarters(id) : [e.to]).includes(c.start))));
   for (const id of Object.keys(c.nodes)) {
-    if (id === c.start || !seen.has(id)) continue; // unreachable nodes: see R2
+    if (isEnd(id) || !seen.has(id)) continue; // unreachable nodes: see R2
     if (hasFallbackToStart(id)) continue;
     const reason = check(id, []);
     if (reason) out.push({ rule: "R4", message: `the result of node '${id}' can get lost: ${reason}` });
@@ -180,6 +195,7 @@ function ruleR5(c) {
   const out = [];
   for (const e of c.withInteractions((i) => i.trigger === "request")) {
     if (e.from === c.start) continue;
+    if (c.fragment && e.from === c.fragmentPlanner) continue;
     const names = e.list.filter((i) => i.trigger === "request").map((i) => i.name);
     out.push({
       rule: "R5",
@@ -360,8 +376,6 @@ function ruleR13(c) {
 // R17: the start node has a type that extends planner. No other node has one.
 function ruleR17(c) {
   const out = [];
-  // The root of the type chain; a type without a chain is its own root.
-  const rootOf = (type, name) => (type && type.chain && type.chain.length ? type.chain[0] : name);
   const startNode = c.known(c.start) ? c.nodes[c.start] : undefined;
   const startType = c.typeOf(c.start);
   if (startNode && startType && rootOf(startType, startNode.type) !== "planner") {
@@ -369,9 +383,30 @@ function ruleR17(c) {
   }
   if (!startNode) return out; // R1 reports a missing start node
   for (const [id, node] of Object.entries(c.nodes)) {
-    if (id === c.start) continue;
-    if (rootOf(c.typeOf(id), node.type) === "planner") {
-      out.push({ rule: "R17", message: `node '${id}': type '${node.type}' extends planner, which only the start node can use` });
+    if (id === c.start || rootOf(c.typeOf(id), node.type) !== "planner") continue;
+    // In a fragment the node 'parent' is the start node; one other planner is allowed.
+    if (c.fragment && id === c.fragmentPlanner) continue;
+    const allowed = c.fragment ? `which only the node '${FRAGMENT_PARENT}' and one other node can use` : "which only the start node can use";
+    out.push({ rule: "R17", message: `node '${id}': type '${node.type}' extends planner, ${allowed}` });
+  }
+  return out;
+}
+
+// R21: a normal pipeline does not use the fragment boundary 'parent' or the interaction 'conclude'.
+function ruleR21(c) {
+  if (c.fragment) return [];
+  const out = [];
+  const add = (message) => out.push({ rule: "R21", message });
+  for (const [id, node] of Object.entries(c.nodes)) {
+    if (node.type === FRAGMENT_PARENT_TYPE) add(`node '${id}': the type '${FRAGMENT_PARENT_TYPE}' is internal; only repository fragments use it`);
+    if (id === FRAGMENT_PARENT) add(`node '${id}': the id '${FRAGMENT_PARENT}' is reserved for repository fragments`);
+  }
+  for (const e of c.edges) {
+    if (e.from === FRAGMENT_PARENT || e.to === FRAGMENT_PARENT) {
+      add(`edge ${e.from} -> ${e.to}: '${FRAGMENT_PARENT}' is reserved for repository fragments`);
+    }
+    if ((e.interactions || []).includes("conclude")) {
+      add(`edge '${e.from} -> ${e.to}': the interaction 'conclude' is allowed only in a repository fragment`);
     }
   }
   return out;
@@ -543,10 +578,11 @@ function ruleR20(c) {
   return out;
 }
 
-const RULES = [ruleR1, ruleR2, ruleR3, ruleR4, ruleR5, ruleR6, ruleR7, ruleR8, ruleR9, ruleR10, ruleR11, ruleR12, ruleR13, ruleR14, ruleR15, ruleR16, ruleR17, ruleR18, ruleR19, ruleR20];
+const RULES = [ruleR1, ruleR2, ruleR3, ruleR4, ruleR5, ruleR6, ruleR7, ruleR8, ruleR9, ruleR10, ruleR11, ruleR12, ruleR13, ruleR14, ruleR15, ruleR16, ruleR17, ruleR18, ruleR19, ruleR20, ruleR21];
 
-function checkPipeline(pipeline, types, interactions) {
-  const c = buildContext(pipeline, types || {}, interactions || {});
+// opts.fragment === true checks a repository fragment (see repo-fragments.js).
+function checkPipeline(pipeline, types, interactions, opts = {}) {
+  const c = buildContext(pipeline, types || {}, interactions || {}, opts);
   return RULES.flatMap((rule) => rule(c));
 }
 

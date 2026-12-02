@@ -166,3 +166,18 @@ test("router: POST /api/lines resolves pipelineName from the user layer", async 
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("the built-in catalog has the internal type fragment-parent and the interaction conclude", () => {
+  const c = build({});
+  assert.equal(c.types["fragment-parent"].layer, "built-in");
+  assert.equal(c.interactions.conclude.layer, "built-in");
+  assert.deepEqual(c.problems, []);
+  const { resolveTypes, loadNodeType } = require("../node-types");
+  const parent = loadNodeType(c.types["fragment-parent"].folder, defaultReadFile);
+  assert.equal(parent.extends, "planner");
+  const resolved = resolveTypes({ planner: loadNodeType(c.types.planner.folder, defaultReadFile), "fragment-parent": parent });
+  const planner = resolved.planner;
+  for (const key of ["session", "workspace", "outcome", "coordinator"]) {
+    assert.equal(resolved["fragment-parent"][key], planner[key], key);
+  }
+});

@@ -200,4 +200,7 @@ function resolveTypes(types) {
   return resolved;
 }
 
-module.exports = { loadNodeType, resolveTypes };
+// Internal types: the catalog loads them, but no list for users shows them.
+const HIDDEN_NODE_TYPES = ["fragment-parent"];
+
+module.exports = { loadNodeType, resolveTypes, HIDDEN_NODE_TYPES };

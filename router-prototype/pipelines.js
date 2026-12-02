@@ -323,4 +323,4 @@ function parsePipeline(text, fileName, readFile) {
   };
 }
 
-module.exports = { parsePipeline, PORTS, NODE_KEYS, SETTING_KEYS, ID_RE, CHECKOUTS, MAX_ROUNDS_LIMIT, SCRIPT_KEYS };
+module.exports = { parsePipeline, parseNode, parseEdge, edgeToText, PORTS, NODE_KEYS, SETTING_KEYS, ID_RE, CHECKOUTS, MAX_ROUNDS_LIMIT, SCRIPT_KEYS };

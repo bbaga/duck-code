@@ -32,7 +32,7 @@ function catalog() {
 const edgeKey = (e) => `${e.from}->${e.to}:${e.interactions.join(",")}`;
 
 test("the built-in interactions exist", () => {
-  assert.deepEqual(dirs("interactions").sort(), ["accept", "arrive", "feedback", "handoff", "report", "rework", "start"]);
+  assert.deepEqual(dirs("interactions").sort(), ["accept", "arrive", "conclude", "feedback", "handoff", "report", "rework", "start"]);
 });
 
 test("the built-in node types include the wait type", () => {

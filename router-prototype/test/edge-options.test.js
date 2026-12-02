@@ -170,3 +170,14 @@ test("route: 400 for broken YAML, unknown node, same node, non-string", async ()
 test("route: 405 for GET", async () => {
   assert.equal((await call("GET")).status, 405);
 });
+
+test("conclude is never offered: R21 excludes it for a planner and an implementor", () => {
+  const pipeline = parse(TWO_NODES);
+  for (const [from, to] of [["planner", "impl"], ["impl", "planner"]]) {
+    const out = ask(pipeline, from, to);
+    assert.ok(!names(out.options).includes("conclude"), `${from} -> ${to}`);
+    const excluded = out.excluded.find((x) => x.name === "conclude");
+    assert.ok(excluded, `${from} -> ${to}`);
+    assert.match(excluded.reasons.join("\n"), /only in a repository fragment/);
+  }
+});
