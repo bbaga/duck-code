@@ -9,6 +9,7 @@
   const EFFORTS = ["low", "medium", "high"];
   const FIELD_TYPES = ["string", "text", "enum", "instance", "instances", "repo", "commit"];
   const CUSTOM = "__custom";
+  const SLOT_NOTE = "These settings are the defaults of the fragment nodes. The fragments come from .duck/pipeline.yaml files in the repository and are read-only here.";
 
   // An unset value: undefined, "", an empty list or an empty object.
   function isEmpty(value) {
@@ -89,7 +90,8 @@
   function selectionExists(selection, model) {
     if (!selection) return false;
     if (selection.kind === "node") return model.nodes.some((n) => n.id === selection.id);
-    return model.edges.some((e) => e.from === selection.from && e.to === selection.to && e.interactions.includes(selection.interaction));
+    return model.edges.some((e) => e.from === selection.from && e.to === selection.to && e.port === selection.port
+      && e.interactions.includes(selection.interaction));
   }
 
   const splitList = (text) => text.split(",").map((s) => s.trim()).filter(Boolean);
@@ -305,18 +307,26 @@
     panel.append(idControl);
     panel.append(selectControl("type", "node.type", node.type || "", [...(type ? [] : [[node.type || "", node.type || "(none)"]]),
       ...palette.nodeTypes.map((t) => [t.name, t.name])], set("type")));
-    panel.append(selectControl("harness", "node.harness", node.harness || "", [["", "(not set)"], ...harnesses.map((h) => [h.id, h.label || h.id]),
-      ...(node.harness && !harnesses.some((h) => h.id === node.harness) ? [[node.harness, node.harness]] : [])], set("harness")));
-    panel.append(modelControl(node, harnesses, "node.model"));
-    panel.append(selectControl("effort", "node.effort", node.effort || "", [["", "(not set)"], ...EFFORTS.map((e) => [e, e])], set("effort")));
-    panel.append(textControl("timeLimit (minutes, above 0)", "node.timeLimit", node.timeLimit, setNumber("timeLimit"), { type: "number", min: 1 }));
-    panel.append(textControl("maxContext (tokens, at least 1000)", "node.maxContext", node.maxContext, setNumber("maxContext"), { type: "number", min: 1000 }));
-    panel.append(promptControl("prompt", "node.prompt", node.prompt, set("prompt")));
-    panel.append(fieldsEditor(node));
-    panel.append(checkList("checks", "node.checks", others, node.checks, set("checks")));
-    panel.append(checkList("after", "node.after", others, node.after, set("after")));
-    panel.append(textControl("maxRounds (1 to " + palette.nodeKeys.maxRoundsLimit + ")", "node.maxRounds", node.maxRounds, setNumber("maxRounds"),
-      { type: "number", min: 1, max: palette.nodeKeys.maxRoundsLimit }));
+    const slot = win.pipelineCanvas.isSlot(palette, node);
+    const common = [
+      selectControl("harness", "node.harness", node.harness || "", [["", "(not set)"], ...harnesses.map((h) => [h.id, h.label || h.id]),
+        ...(node.harness && !harnesses.some((h) => h.id === node.harness) ? [[node.harness, node.harness]] : [])], set("harness")),
+      modelControl(node, harnesses, "node.model"),
+      selectControl("effort", "node.effort", node.effort || "", [["", "(not set)"], ...EFFORTS.map((e) => [e, e])], set("effort")),
+      textControl("timeLimit (minutes, above 0)", "node.timeLimit", node.timeLimit, setNumber("timeLimit"), { type: "number", min: 1 }),
+      textControl("maxContext (tokens, at least 1000)", "node.maxContext", node.maxContext, setNumber("maxContext"), { type: "number", min: 1000 })];
+    if (slot) {
+      // A slot node has only these keys (rule R19). The fragments themselves are not edited here.
+      panel.append(el("p", { class: "hint insNote" }, SLOT_NOTE), checkList("checks", "node.checks", others, node.checks, set("checks")), ...common);
+    } else {
+      panel.append(...common);
+      panel.append(promptControl("prompt", "node.prompt", node.prompt, set("prompt")));
+      panel.append(fieldsEditor(node));
+      panel.append(checkList("checks", "node.checks", others, node.checks, set("checks")));
+      panel.append(checkList("after", "node.after", others, node.after, set("after")));
+      panel.append(textControl("maxRounds (1 to " + palette.nodeKeys.maxRoundsLimit + ")", "node.maxRounds", node.maxRounds, setNumber("maxRounds"),
+        { type: "number", min: 1, max: palette.nodeKeys.maxRoundsLimit }));
+    }
     if (type && type.runner === "script") {
       const section = el("section", { class: "insSection", "aria-label": "Script settings" }, el("h3", {}, "Script settings"));
       section.append(scriptsEditor(node), triState("failFast", "node.failFast", node.failFast, set("failFast")),
@@ -343,7 +353,8 @@
       delete layout.nodes[oldId];
       const arrows = {};
       for (const [k, v] of Object.entries(layout.arrows || {})) {
-        arrows[k.replace(/^([^>]*?)->([^:]*):/, (all, from, to) => (from === oldId ? newId : from) + "->" + (to === oldId ? newId : to) + ":")] = v;
+        // A key is "<from>[.<port>]-><to>:<name>".
+        arrows[k.replace(/^([^>.]*?)(\.[^>]*)?->([^:]*):/, (all, from, port, to) => (from === oldId ? newId : from) + (port || "") + "->" + (to === oldId ? newId : to) + ":")] = v;
       }
       layout.arrows = arrows;
       localStorage.setItem(storeKey, JSON.stringify(layout));
@@ -360,18 +371,30 @@
     return panel;
   }
 
-  function arrowPanel(sel, model) {
-    const edge = model.edges.find((e) => e.from === sel.from && e.to === sel.to);
+  // The port of an arrow that leaves a slot node: none, pass or fail. The arrow moves to the edge with the new port.
+  function portControl(sel) {
+    return selectControl("port", "arrow.port", sel.port || "none", [["none", "none"], ...win.pipelineCanvas.PORTS.map((p) => [p, p])], (value) => {
+      const port = value === "none" ? undefined : value;
+      change((m) => win.pipelineCanvas.setArrowPort(m, sel.from, sel.to, sel.interaction, sel.port, port)).then(() => {
+        const moved = document.querySelector("[data-arrow=\"" + win.pipelineCanvas.arrowKey(sel.from, sel.to, sel.interaction, port) + "\"]");
+        if (moved) moved.dispatchEvent(new MouseEvent("click", { bubbles: true })); // keep the arrow selected
+      });
+    });
+  }
+
+  function arrowPanel(sel, model, palette) {
+    const edge = model.edges.find((e) => e.from === sel.from && e.to === sel.to && e.port === sel.port);
     const others = edge ? edge.interactions.filter((i) => i !== sel.interaction) : [];
     const panel = el("div", { class: "insPanel" }, el("h2", {}, "Arrow"),
-      el("dl", { class: "insDl" }, el("dt", {}, "from"), el("dd", {}, sel.from), el("dt", {}, "to"), el("dd", {}, sel.to),
+      el("dl", { class: "insDl" }, el("dt", {}, "from"), el("dd", {}, sel.from + (sel.port ? "." + sel.port : "")), el("dt", {}, "to"), el("dd", {}, sel.to),
         el("dt", {}, "interaction"), el("dd", {}, sel.interaction),
         el("dt", {}, "other interactions"), el("dd", {}, others.length ? others.join(", ") : "none")));
     if (typeof win.pipelineCanvas.openInteractionDialog === "function" && !ro()) {
       const button = el("button", { type: "button", "data-k": "arrow.edit" }, "Edit interactions");
-      button.addEventListener("click", () => win.pipelineCanvas.openInteractionDialog(sel.from, sel.to));
+      button.addEventListener("click", () => win.pipelineCanvas.openInteractionDialog(sel.from, sel.to, undefined, sel.port));
       panel.append(button);
     }
+    if (win.pipelineCanvas.isSlot(palette, model.nodes.find((n) => n.id === sel.from))) panel.append(portControl(sel));
     return panel;
   }
 
@@ -387,7 +410,7 @@
     host.textContent = "";
     counter = 0;
     const node = selection && selection.kind === "node" && model.nodes.find((n) => n.id === selection.id);
-    host.append(node ? nodePanel(node, model, data) : selection && selection.kind === "arrow" ? arrowPanel(selection, model) : pipelinePanel(model));
+    host.append(node ? nodePanel(node, model, data) : selection && selection.kind === "arrow" ? arrowPanel(selection, model, data.palette) : pipelinePanel(model));
     if (focus && focus.k) {
       const target = host.querySelector("[data-k=\"" + focus.k + "\"]");
       if (target) {
