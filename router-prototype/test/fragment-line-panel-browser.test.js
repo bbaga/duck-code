@@ -77,3 +77,38 @@ test("line panel: fragment groups sit in dashed external boundaries", async (t) 
     await fx.close();
   }
 });
+
+test("line panel: inherited-value tags show on first load, with no save", async (t) => {
+  const fx = await startDashboardFixture();
+  const config = require("../pipeline-config");
+  const realResolve = config.resolveNodeSettings;
+  let page = null;
+  try {
+    const line = require("../server").lines.get(fx.lineId);
+    line.graph = fragmentLineGraph().graph;
+    // The router of this branch does not fill "inherited" yet (task T4): add it to the
+    // effective settings of one fragment node, as the line API sends them on first load.
+    config.resolveNodeSettings = (...args) => {
+      const settings = realResolve(...args);
+      return args[1] === "slot--app--lead--impl" ? { ...settings, inherited: { model: "parent" } } : settings;
+    };
+    try { page = await openPage(fx.url, { initScript: STUBS }); }
+    catch (e) {
+      if (e.code === "BROWSER_UNAVAILABLE") return t.skip("Chrome is missing: " + e.message);
+      throw e;
+    }
+    await page.setViewport(1100, 1100);
+    await page.waitFor("/browser[- ]line/i.test(document.body.innerText)");
+    await page.evaluate("[...document.querySelectorAll('button.tabBtn')].find((b) => b.textContent === 'Pipeline').click()");
+    await page.waitFor(`${PANE} && !${PANE}.hidden && ${PANE}.querySelector('.fragRowHead')`);
+    // No "Save settings" click and no "pipeline" event: the tag comes from the first load.
+    const tags = await page.evaluate(`[...${PANE}.querySelectorAll('.phaseRow')].flatMap((row) =>
+      [...row.querySelectorAll('.inheritTag')].map((tag) => [row.querySelector('.phaseName').textContent, tag.textContent]))`);
+    assert.deepEqual(tags.map(([, text]) => text), ["model: parent"]);
+    assert.match(tags[0][0], /impl/, "the tag sits in the row of the fragment node");
+  } finally {
+    config.resolveNodeSettings = realResolve;
+    if (page) await page.close();
+    await fx.close();
+  }
+});
