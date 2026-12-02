@@ -7,6 +7,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { createChainRuntime } = require("../chain-runtime");
 const { createWaitRuntime } = require("../wait-runtime");
+const { starterOf } = require("../starter-routing");
 const { CHAIN, STAGE, resolve } = require("./choreo-fixtures");
 
 const FRAGMENT = { fragmentRun: "run-1", fragmentScope: "scope-1", fragmentEntry: "impl", fragmentNode: "head",
@@ -126,6 +127,60 @@ test("a stage handoff to a second stage is not final and tells nobody", () => {
   assert.equal(r.checkers.length, 2, "two checkers start");
   assert.equal(r.starter.length, 0);
   for (const c of r.checkers) assert.equal(c.startedBy, "run-1");
+});
+
+// A handoff checker of a fragment chain inherits the fields of its head. Its report goes to the starter of the head.
+test("chain in a fragment: the checker report goes to the run that started the head", () => {
+  const r = rig();
+  r.line.workers.set("run-1", { id: "run-1", runner: "fragment" });
+  r.chain.routeCompleted(r.line, r.head, { timedOut: false });
+  const [checker] = r.checkers;
+  assert.equal(checker.startedBy, "run-1", "the checker inherited the fields of the head");
+  r.end(checker, "pass");
+  assert.equal(r.starter.length, 1);
+  assert.equal(r.starter[0].worker, r.head, "the head tells, so the starter is the starter of the head");
+  assert.equal(starterOf(r.line, r.starter[0].worker).kind, "run");
+  assert.equal(starterOf(r.line, r.starter[0].worker).run.id, "run-1");
+  assert.deepEqual(r.starter[0].meta, { outcome: "pass", final: true });
+});
+
+test("chain in a fragment planner: the checker report goes to the instance that started the head", () => {
+  const r = rig({ fields: { ...FRAGMENT, startedBy: "lead-1" } });
+  r.line.workers.set("lead-1", { id: "lead-1", runner: "claude", role: "implementor" });
+  r.chain.routeCompleted(r.line, r.head, { timedOut: false });
+  assert.equal(r.checkers[0].startedBy, "lead-1");
+  r.end(r.checkers[0], "pass");
+  assert.equal(r.starter.length, 1);
+  assert.equal(r.starter[0].worker, r.head);
+  const target = starterOf(r.line, r.starter[0].worker);
+  assert.equal(target.kind, "instance");
+  assert.equal(target.instance.id, "lead-1");
+  assert.deepEqual(r.starter[0].meta, { outcome: "pass", final: true });
+});
+
+test("a fragment entry checker (no auto) tells its own starter, not the head of its source", () => {
+  // A graph where the checker has only a report edge, as an entry of a fragment has (after the expansion).
+  const graph = resolve(`name: entry
+start: planner
+nodes:
+  planner: { type: planner }
+  impl: { type: backend-implementor }
+  val: { type: backend-validator, checks: [impl] }
+edges:
+  - planner -> impl: start, feedback, accept
+  - impl -> planner: report
+  - planner -> val: start
+  - val -> planner: report
+`);
+  const r = rig({ graph, fields: {} });
+  const entry = { id: "e1", name: "lint", node: "val", role: "validator", validates: r.head.id, status: "running",
+    branch: "b/head", repo: "api", sessionId: "s-e1", startedBy: "run-1", fragmentRun: "run-1",
+    validationSource: { auto: false } };
+  r.line.workers.set(entry.id, entry);
+  r.end(entry, "pass");
+  assert.equal(r.starter.length, 1);
+  assert.equal(r.starter[0].worker, entry);
+  assert.deepEqual(r.starter[0].meta, { outcome: "pass", final: true });
 });
 
 // The wait runtime.

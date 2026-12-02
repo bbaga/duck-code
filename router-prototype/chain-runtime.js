@@ -261,8 +261,11 @@ function createChainRuntime(deps) {
     const text = renderKind(line, worker, head, "report", timedOut);
     const arrival = actions.find((a) => a.kind === "arrive");
     if (arrival && head) return arrive(line, head, arrival.to, worker, text);
-    // A rework action of a run outside a stage has no runtime: the planner gets the report.
-    if (text && actions.length > 0) tell(line, text, head || worker, { outcome, final: true });
+    // A rework action of a run outside a stage has no runtime: the starter gets the report.
+    // A fragment entry checker has a starter of its own (the run worker): its head is the source of the
+    // run, which the planner started. The report goes to the starter of the entry.
+    const reporter = worker.startedBy ? worker : head || worker;
+    if (text && actions.length > 0) tell(line, text, reporter, { outcome, final: true });
   }
 
   // The feedback of the planner starts the chain again from the head: the stage clears.

@@ -130,6 +130,8 @@ test("a checker entry that checks the parent targets the source", () => {
   const call = ctx.calls.checker[0];
   assert.equal(call.nodeId, "slot--app--web--lint");
   assert.equal(call.target, ctx.source);
+  assert.notEqual(call.fields.source.auto, true, "an entry is not a stage member: no auto");
+  assert.equal(call.fields.source.workerId, "src");
 });
 
 test("two entries: the fragment ends after both final results", () => {
@@ -324,6 +326,8 @@ test("a nested slot entry starts through createSourceChecker with the member fie
     fragmentEntry: "slot--app--web--lint", fragmentNode: "lint", startedBy: run.id });
   const nested = member(ctx, run.fragments.web.members[1]);
   assert.equal(nested.startedBy, run.id);
+  assert.notEqual(call.fields.source.auto, true, "a nested slot entry has no auto");
+  assert.equal(call.fields.source.workerId, "src");
   assert.equal(run.fragments.web.reason, null);
 });
 
