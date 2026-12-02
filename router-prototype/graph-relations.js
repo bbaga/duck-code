@@ -4,6 +4,8 @@
 // node. Pure. The result depends only on the declared relations: node ids,
 // type names, phases and roles carry no meaning here.
 
+const { scopedGraph } = require("./graph-scope");
+
 function has(obj, key) {
   return obj !== null && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key);
 }
@@ -151,8 +153,9 @@ function placeRows(ids, start, edges, columns) {
 
 // graph: { start, nodes, edges, interactions, types }.
 // Returns { relations, columns, rows, cycle, cycleCauses }.
-function graphRelations(graph) {
-  const g = graph || {};
+// Nodes of a fragment take no column and no row, unless the caller gives a scope id.
+function graphRelations(graph, scope = null) {
+  const g = scopedGraph(graph || {}, scope);
   const ids = Object.keys(g.nodes || {});
   const { relations, ownWorktree, needsWork } = declaredRelations(g);
   const steps = orderingSteps(g, relations, ownWorktree, needsWork);
