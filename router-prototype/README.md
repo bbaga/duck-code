@@ -232,6 +232,10 @@ run settings `harness`, `model`, `effort`, `timeLimit`, `maxContext`, plus
   quoted, because YAML would read it as a list. The names after the colon are
   interaction names; their meaning is in the interaction files. Two edges for
   the same `from` and `to` are an error.
+- The `from` side of an edge can be `<id>.pass` or `<id>.fail`: a port edge of
+  a node whose type has `runner: fragment`. The edge carries its interactions
+  only when the node ends with that verdict. Two edges with the same `from`
+  and `to` but different ports are allowed. The `to` side has no port.
 - `checks: [impl]` on a node whose type has `workspace: source` names the
   implementor nodes it checks. The `source` of a `start` call must be an
   instance of one of them.
@@ -516,6 +520,8 @@ when the pipelines API saves or validates it. Each error has a `rule` and a
 | R16 | Wait shape. An `arrive` edge F -> W needs W with a type with `runner: wait`, and F with `checks` or an `own-worktree` type. A wait node sets no `checks`, `after`, `scripts`, `failFast`, `required`, `checkout`, `harness`, `model`, `effort`, `maxContext`, `prompt` or `fields`. Its `complete` create edges go only to `integration` nodes. |
 | R18 | Stage shape. The stage of a node F is the set of targets of its `complete` create edges. The members of a stage have the same outgoing `complete` create targets and `arrive` targets. A script node in a stage with two or more members needs `checkout: clean`. No member lists another member in `after`. |
 | R17 | The type chain of the start node starts at `planner`. No other node has a type whose root is `planner`. |
+| R19 | A node whose type has `runner: fragment` has a non-empty `checks`; each checked node has a type with `workspace: own-worktree`. It sets only `type`, `checks`, `harness`, `model`, `effort`, `maxContext` and `timeLimit`. |
+| R20 | A port (`<id>.pass` or `<id>.fail`) is allowed only on a node whose type has `runner: fragment`. A port edge uses only `complete`-triggered interactions. A plain edge and a port edge cannot carry the same interaction to the same target. |
 
 Two more error codes can appear: `LOAD` (the text, a node type, an interaction
 or a prompt file does not parse or load) and `NAME` (the name is not allowed,

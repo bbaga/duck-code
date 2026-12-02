@@ -8,7 +8,7 @@
 
 const { isDeepStrictEqual } = require("node:util");
 const YAML = require("yaml");
-const { NODE_KEYS, SETTING_KEYS, ID_RE, CHECKOUTS, MAX_ROUNDS_LIMIT, SCRIPT_KEYS } = require("./pipelines");
+const { PORTS, NODE_KEYS, SETTING_KEYS, ID_RE, CHECKOUTS, MAX_ROUNDS_LIMIT, SCRIPT_KEYS } = require("./pipelines");
 const { loadNodeType, resolveTypes } = require("./node-types");
 const { loadInteraction } = require("./interactions");
 
@@ -19,16 +19,28 @@ const isMapping = (v) => v !== null && typeof v === "object" && !Array.isArray(v
 
 // ---- edge items ----
 
-function parseSide(text) {
-  const t = text.trim();
-  const parts = t.startsWith("[") && t.endsWith("]") ? t.slice(1, -1).split(",") : [t];
-  const ids = parts.map((p) => p.trim());
-  const bad = ids.find((id) => !ID_RE.test(id));
-  if (bad !== undefined) throw new Error(`'${bad}' is not a node id`);
-  return ids;
+// One entry of a side -> { id, port }. A port ("<id>.<port>") is allowed on the source side only.
+function parseEntry(text, allowPort) {
+  const dot = text.indexOf(".");
+  if (dot < 0) {
+    if (!ID_RE.test(text)) throw new Error(`'${text}' is not a node id`);
+    return { id: text };
+  }
+  if (!allowPort) throw new Error(`'${text}': a port ('.') is allowed only on the source side`);
+  const id = text.slice(0, dot);
+  const port = text.slice(dot + 1);
+  if (!ID_RE.test(id)) throw new Error(`'${id}' is not a node id`);
+  if (!PORTS.includes(port)) throw new Error(`'${text}': the port must be one of: ${PORTS.join(", ")}`);
+  return { id, port };
 }
 
-// One YAML edge item (a string, or a mapping with one key) -> [{ from, to, interactions }].
+function parseSide(text, allowPort = false) {
+  const t = text.trim();
+  const parts = t.startsWith("[") && t.endsWith("]") ? t.slice(1, -1).split(",") : [t];
+  return parts.map((p) => parseEntry(p.trim(), allowPort));
+}
+
+// One YAML edge item (a string, or a mapping with one key) -> [{ from, port?, to, interactions }].
 function parseEdgeItem(item) {
   let text = item;
   if (isMapping(item) && Object.keys(item).length === 1) {
@@ -40,12 +52,15 @@ function parseEdgeItem(item) {
   if (arrow < 0) throw new Error("missing '->'");
   const colon = text.indexOf(":", arrow + 2);
   if (colon < 0) throw new Error("missing ':' and the interaction names");
-  const from = parseSide(text.slice(0, arrow));
-  const to = parseSide(text.slice(arrow + 2, colon));
+  const from = parseSide(text.slice(0, arrow), true);
+  const to = parseSide(text.slice(arrow + 2, colon)).map((e) => e.id);
   const names = text.slice(colon + 1).split(",").map((s) => s.trim());
   const badName = names.find((n) => !ID_RE.test(n));
   if (badName !== undefined) throw new Error(`'${badName}' is not an interaction name`);
-  return from.flatMap((f) => to.map((t) => ({ from: f, to: t, interactions: names.slice() })));
+  return from.flatMap((f) => to.map((t) => (
+    f.port === undefined
+      ? { from: f.id, to: t, interactions: names.slice() }
+      : { from: f.id, port: f.port, to: t, interactions: names.slice() })));
 }
 
 // ---- text -> model ----
@@ -120,6 +135,9 @@ function modelError(model) {
     if (!Array.isArray(e.interactions) || e.interactions.length === 0 || e.interactions.some((n) => typeof n !== "string")) {
       return `model.edges[${i}].interactions must be a non-empty list of strings`;
     }
+    if (e.port !== undefined && !PORTS.includes(e.port)) {
+      return `model.edges[${i}].port must be one of: ${PORTS.join(", ")}`;
+    }
     if (e.item !== undefined && e.item !== null && !Number.isInteger(e.item)) return `model.edges[${i}].item must be an integer`;
   }
   return null;
@@ -169,9 +187,10 @@ function applyNodes(doc, raw, model) {
   }
 }
 
-const pairKey = (e) => `${e.from}\0${e.to}`;
+const fromText = (e) => (e.port === undefined ? e.from : `${e.from}.${e.port}`);
+const pairKey = (e) => `${fromText(e)}\0${e.to}`;
 const sameInteractions = (a, b) => isDeepStrictEqual(a, b);
-const pairText = (e) => `${e.from} -> ${e.to}: ${e.interactions.join(", ")}`;
+const pairText = (e) => `${fromText(e)} -> ${e.to}: ${e.interactions.join(", ")}`;
 
 function applyEdges(doc, raw, model) {
   const byItem = new Map();

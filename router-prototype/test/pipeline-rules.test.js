@@ -498,3 +498,90 @@ test("R18: a stage member does not list a sibling in after", () => {
   const bad = swap(choreo.STAGE, "checks: [impl], maxRounds: 3 }", "checks: [impl], maxRounds: 3, after: [lint] }");
   assert.ok(choreo.rulesOf(bad).includes("R18"));
 });
+
+// ---- R19 and R20 ----
+
+types["repo-fragment"] = mk("fresh", "source", "verdict", { runner: "fragment", chain: ["repo-fragment"] });
+
+const EXAMPLE = `
+name: frag-example
+start: planner
+nodes:
+  planner:      { type: planner }
+  backend-impl: { type: backend-implementor }
+  backend-val:  { type: backend-validator, checks: [backend-impl] }
+  repo-checks:  { type: repo-fragment, checks: [backend-impl], model: sonnet }
+  integration:  { type: integration-validator }
+edges:
+  - planner -> backend-impl: start, feedback, accept
+  - backend-impl -> planner: report
+  - planner -> [backend-val, repo-checks]: start
+  - backend-val -> planner: report
+  - repo-checks.pass -> planner: report
+  - repo-checks.fail -> planner: report
+  - planner -> integration: start
+  - integration -> planner: report
+`;
+
+test("the fragment example pipeline has no errors", () => {
+  assert.deepEqual(check(parse(EXAMPLE)), []);
+});
+
+test("R8: two port edges with different ports to the same target are allowed", () => {
+  assert.deepEqual(messages(parse(EXAMPLE), "R8"), []);
+});
+
+test("R19: a fragment node needs a non-empty checks list", () => {
+  const p = parse(EXAMPLE);
+  delete p.nodes["repo-checks"].checks;
+  assert.match(messages(p, "R19").join("\n"), /needs a non-empty checks/);
+  p.nodes["repo-checks"].checks = [];
+  assert.match(messages(p, "R19").join("\n"), /needs a non-empty checks/);
+});
+
+test("R19: a checked node needs workspace own-worktree", () => {
+  const p = parse(EXAMPLE);
+  p.nodes["repo-checks"].checks = ["backend-val"];
+  assert.match(messages(p, "R19").join("\n"), /checks 'backend-val'.*own-worktree/);
+});
+
+test("R19: a fragment node cannot set the keys of an agent or a script node", () => {
+  for (const [key, value] of [["prompt", "x"], ["fields", {}], ["scripts", [{ name: "u", run: "t" }]], ["after", ["backend-val"]],
+    ["failFast", true], ["required", true], ["checkout", "clean"], ["maxRounds", 2]]) {
+    const p = parse(EXAMPLE);
+    p.nodes["repo-checks"][key] = value;
+    assert.match(messages(p, "R19").join("\n"), new RegExp(`cannot set ${key}`), key);
+  }
+});
+
+test("R19: timeLimit, harness, effort and maxContext are allowed", () => {
+  const p = parse(EXAMPLE);
+  Object.assign(p.nodes["repo-checks"], { timeLimit: 60, harness: "vibe", effort: "low", maxContext: 1000 });
+  assert.deepEqual(messages(p, "R19"), []);
+});
+
+test("R20: a port is allowed only on a fragment node", () => {
+  const p = parse(EXAMPLE.replace("backend-val -> planner: report", "backend-val.pass -> planner: report"));
+  assert.match(messages(p, "R20").join("\n"), /backend-val\.pass -> planner: a port is allowed only on a node whose type has runner: fragment/);
+});
+
+test("R20: a port edge uses complete-triggered interactions only", () => {
+  const p = parse(EXAMPLE.replace("repo-checks.pass -> planner: report", "repo-checks.pass -> planner: report, accept"));
+  assert.match(messages(p, "R20").join("\n"), /'accept' has trigger: request/);
+});
+
+test("R20: a plain edge and a port edge cannot carry the same interaction to one target", () => {
+  const p = parse(`${EXAMPLE}  - repo-checks -> planner: report\n`);
+  assert.match(messages(p, "R20").join("\n"), /interaction 'report' is also on the edge repo-checks -> planner without a port/);
+});
+
+test("R20: a plain edge with another interaction next to a port edge is allowed", () => {
+  const p = parse(`${EXAMPLE}  - repo-checks -> planner: spawn-done\n`);
+  assert.deepEqual(messages(p, "R20"), []);
+});
+
+test("R20: an unknown port in a model object is reported", () => {
+  const p = parse(EXAMPLE);
+  p.edges[4].port = "maybe";
+  assert.match(messages(p, "R20").join("\n"), /the port must be one of: pass, fail/);
+});

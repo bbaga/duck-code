@@ -1,6 +1,6 @@
 "use strict";
 
-// Pipeline rules R1-R18. Pure: no file reads. Runs every rule and returns
+// Pipeline rules R1-R20. Pure: no file reads. Runs every rule and returns
 // a list of { rule, message }. An empty list means the pipeline is good.
 
 const { placeholders, TemplateError } = require("./template");
@@ -255,10 +255,10 @@ function ruleR8(c) {
   }
   const pairs = new Set();
   for (const e of c.edges) {
-    const label = `edge ${e.from} -> ${e.to}`;
+    const label = `edge ${e.port === undefined ? e.from : `${e.from}.${e.port}`} -> ${e.to}`;
     for (const side of [e.from, e.to]) if (!c.known(side)) add(`${label}: unknown node '${side}'`);
     for (const name of e.interactions || []) if (!c.inter(name)) add(`${label}: unknown interaction '${name}'`);
-    const key = `${e.from}\0${e.to}`;
+    const key = `${e.from}\0${e.port === undefined ? "" : e.port}\0${e.to}`;
     if (pairs.has(key)) add(`${label}: duplicate edge`);
     pairs.add(key);
   }
@@ -273,6 +273,7 @@ function ruleR9(c) {
     if (type && type.workspace !== "source") {
       out.push({ rule: "R9", message: `node '${id}' has checks, so its type '${node.type}' needs workspace: source (has ${type.workspace})` });
     }
+    if (type && type.runner === "fragment") continue; // R19 checks the targets
     for (const target of node.checks) {
       const t = c.typeOf(target);
       if (t && t.workspace !== "own-worktree") {
@@ -321,7 +322,7 @@ function ruleR11(c) {
       if (root !== "script-check") {
         add(`node '${id}': the root of type '${node.type}' must be script-check (is ${root})`);
       }
-    } else {
+    } else if (type.runner !== "fragment") { // R19 names the keys of a fragment node
       for (const key of ["scripts", "failFast", "required", "checkout"]) {
         if (key in node) add(`node '${id}': ${key} needs a node type with runner: script (type '${node.type}' runs an agent)`);
       }
@@ -486,7 +487,63 @@ function ruleR18(c) {
   return out;
 }
 
-const RULES = [ruleR1, ruleR2, ruleR3, ruleR4, ruleR5, ruleR6, ruleR7, ruleR8, ruleR9, ruleR10, ruleR11, ruleR12, ruleR13, ruleR14, ruleR15, ruleR16, ruleR17, ruleR18];
+const FRAGMENT_ALLOWED_KEYS = ["type", "checks", "harness", "model", "effort", "maxContext", "timeLimit"];
+const FRAGMENT_PORTS = ["pass", "fail"];
+
+// R19: a node of a type with runner fragment runs the repository fragments for
+// the nodes it checks. No agent runs, so it sets only the keys of the list.
+function ruleR19(c) {
+  const out = [];
+  const add = (message) => out.push({ rule: "R19", message });
+  for (const [id, node] of Object.entries(c.nodes)) {
+    const type = c.typeOf(id);
+    if (!type || type.runner !== "fragment") continue;
+    if (!Array.isArray(node.checks) || node.checks.length === 0) {
+      add(`node '${id}': a fragment node needs a non-empty checks list`);
+    }
+    for (const target of Array.isArray(node.checks) ? node.checks : []) {
+      const t = c.typeOf(target);
+      if (t && t.workspace !== "own-worktree") {
+        add(`node '${id}' checks '${target}', whose type '${c.nodes[target].type}' needs workspace: own-worktree (has ${t.workspace})`);
+      }
+    }
+    for (const key of Object.keys(node)) {
+      if (!FRAGMENT_ALLOWED_KEYS.includes(key)) {
+        add(`node '${id}': a fragment node cannot set ${key} (allowed: ${FRAGMENT_ALLOWED_KEYS.join(", ")})`);
+      }
+    }
+  }
+  return out;
+}
+
+// R20: a port edge leaves a fragment node, uses complete-triggered interactions
+// only, and does not repeat an interaction of a plain edge to the same target.
+function ruleR20(c) {
+  const out = [];
+  const add = (message) => out.push({ rule: "R20", message });
+  for (const e of c.edges) {
+    if (e.port === undefined) continue;
+    const label = `edge ${e.from}.${e.port} -> ${e.to}`;
+    if (!FRAGMENT_PORTS.includes(e.port)) add(`${label}: the port must be one of: ${FRAGMENT_PORTS.join(", ")}`);
+    const type = c.typeOf(e.from);
+    if (type && type.runner !== "fragment") {
+      add(`${label}: a port is allowed only on a node whose type has runner: fragment (type '${c.nodes[e.from].type}' has runner: ${type.runner})`);
+    }
+    for (const name of e.interactions || []) {
+      const i = c.inter(name);
+      if (i && i.trigger !== "complete") add(`${label}: a port edge needs interactions with trigger: complete ('${name}' has trigger: ${i.trigger})`);
+    }
+    for (const plain of c.edges) {
+      if (plain.port !== undefined || plain.from !== e.from || plain.to !== e.to) continue;
+      for (const name of (e.interactions || []).filter((n) => (plain.interactions || []).includes(n))) {
+        add(`${label}: interaction '${name}' is also on the edge ${e.from} -> ${e.to} without a port`);
+      }
+    }
+  }
+  return out;
+}
+
+const RULES = [ruleR1, ruleR2, ruleR3, ruleR4, ruleR5, ruleR6, ruleR7, ruleR8, ruleR9, ruleR10, ruleR11, ruleR12, ruleR13, ruleR14, ruleR15, ruleR16, ruleR17, ruleR18, ruleR19, ruleR20];
 
 function checkPipeline(pipeline, types, interactions) {
   const c = buildContext(pipeline, types || {}, interactions || {});
