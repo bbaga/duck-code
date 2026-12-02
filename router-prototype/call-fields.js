@@ -5,7 +5,7 @@
 
 const { isDeepStrictEqual } = require("node:util");
 const { placeholders } = require("./template");
-const { scopedGraph } = require("./graph-scope");
+const { scopedGraph, defaultsPromptOf } = require("./graph-scope");
 const { checkValues, isRouterVariable, splitInstances, MAX_INSTANCES } = require("./fields");
 
 function has(obj, key) {
@@ -43,13 +43,14 @@ function promptFields(resolved, nodeId) {
     if (inType) return typeFields[v];
     throw new Error(`${where}: caller field '${v}' is not declared`);
   };
-  const defaults = resolved.defaults && resolved.defaults.prompt;
+  const defaults = defaultsPromptOf(resolved, node);
+  const defaultsBy = node.fragment ? "fragment defaults" : "pipeline defaults";
   const out = [];
   for (const v of callerVars(type.body)) {
     out.push({ name: v, decl: declOf(v, `node type '${type.name}'`), requiredBy: `node type ${node.type}` });
   }
   for (const v of callerVars(defaults)) {
-    out.push({ name: v, decl: declOf(v, "defaults prompt"), requiredBy: "pipeline defaults" });
+    out.push({ name: v, decl: declOf(v, "defaults prompt"), requiredBy: defaultsBy });
   }
   for (const v of callerVars(node.prompt)) {
     out.push({ name: v, decl: declOf(v, `prompt of node '${nodeId}'`), requiredBy: `pipeline node ${nodeId}` });

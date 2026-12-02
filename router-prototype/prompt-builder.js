@@ -11,7 +11,7 @@ const { CHANGESET_LIMIT } = require("./changeset");
 const { pipelineCapabilities, scopeOf } = require("./line-graph");
 const { stageOf, maxRoundsOf } = require("./choreography");
 const { fragmentSummary } = require("./repo-fragments");
-const { scopedGraph } = require("./graph-scope");
+const { scopedGraph, defaultsPromptOf } = require("./graph-scope");
 
 function has(obj, key) {
   return obj !== null && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key);
@@ -47,7 +47,7 @@ function renderParts(resolved, nodeId, routerValues, callerValues) {
   }
 
   const values = { ...caller, ...router };
-  const rendered = [type.body, resolved.defaults && resolved.defaults.prompt, node.prompt]
+  const rendered = [type.body, defaultsPromptOf(resolved, node), node.prompt]
     .map((p, i) => ({ p, i }))
     .filter(({ p }) => typeof p === "string" && p.trim() !== "")
     .map(({ p, i }) => ({ i, text: render(p, values, { keepTaskMarker: true }).replace(PROTOCOL_MARKER, "").replace(/\n+$/, "") }))

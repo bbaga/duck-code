@@ -282,3 +282,36 @@ test("gateLines names the fragment slot and keeps the output of a graph without 
   assert.deepEqual(before, []);
   assert.deepEqual(gateLines(graph, null), gateLines(JSON.parse(JSON.stringify(graph)), null));
 });
+
+// A line graph with a fragment node. The line defaults prompt differs from the fragment one.
+function withFragments(groups) {
+  const r = tiny();
+  r.nodes.f = { type: "t", prompt: "Node rule.", fragment: { scope: "s1", slot: "slot", repo: "app", name: "web", node: "f", depth: 1, entry: true } };
+  r.fragmentGroups = groups;
+  return r;
+}
+
+test("a node of a fragment uses the defaults prompt of its fragment, not the line one", () => {
+  const r = withFragments([{ scope: "s1", defaultsPrompt: "Fragment rule for {{line.name}}." }]);
+  assert.equal(buildPrompt(r, "f", { line: { name: "L" } }, { task: "T" }),
+    "Hello T on L.\n\nFragment rule for L.\n\nNode rule.");
+});
+
+test("a node of a fragment without defaults gets no defaults prompt, not the line one", () => {
+  const r = withFragments([{ scope: "s1" }]);
+  assert.equal(buildPrompt(r, "f", { line: { name: "L" } }, { task: "T" }), "Hello T on L.\n\nNode rule.");
+  r.fragmentGroups = [];
+  assert.equal(buildPrompt(r, "f", { line: { name: "L" } }, { task: "T" }), "Hello T on L.\n\nNode rule.");
+});
+
+test("a node of a nested fragment uses the defaults of its own fragment", () => {
+  const r = withFragments([{ scope: "s0", defaultsPrompt: "Outer." }, { scope: "s1", defaultsPrompt: "Inner." }]);
+  assert.equal(buildPrompt(r, "f", { line: { name: "L" } }, { task: "T" }), "Hello T on L.\n\nInner.\n\nNode rule.");
+});
+
+test("a line node keeps the line defaults prompt when the graph has fragments", () => {
+  const r = withFragments([{ scope: "s1", defaultsPrompt: "Fragment rule." }]);
+  r.nodes.a.prompt = "Node rule.";
+  assert.equal(buildPrompt(r, "a", { line: { name: "L" } }, { task: "T" }),
+    "Hello T on L.\n\nDefault rule for L.\n\nNode rule.");
+});
