@@ -59,7 +59,7 @@ const SOURCE = { id: "src", name: "Impl-One", runner: "claude", role: "implement
   changeset: { files: [{ path: "apps/web/a.js" }, { path: "apps/lead/b.js" }] } };
 
 // A line with a slot, the expanded graph and fake deps that record every call.
-function setup({ fragments = [web], cap = 10, files, plannerOut } = {}) {
+function setup({ fragments = [web], cap = 10, files, plannerOut, resumeOut = { ok: true } } = {}) {
   const graph = clone(loadBuiltinPipeline("default", fs, ROOT));
   graph.nodes.slot = { type: "repo-fragment", checks: ["backend-impl"] };
   graph.types["repo-fragment"] = clone(catalog.types["repo-fragment"]);
@@ -67,7 +67,7 @@ function setup({ fragments = [web], cap = 10, files, plannerOut } = {}) {
   const expanded = expandFragmentSlots(graph, { app: snapshot }, catalog);
   const source = { ...clone(SOURCE), ...(files ? { changeset: { files } } : {}) };
   const line = { id: "L1", graph: expanded, repoFragments: { app: snapshot }, workers: new Map([["src", source]]) };
-  const calls = { own: [], checker: [], integration: [], planner: [], stopped: [], completed: [], saves: 0 };
+  const calls = { own: [], checker: [], integration: [], planner: [], resume: [], stopped: [], completed: [], saves: 0 };
   let counter = 0;
   const make = (fields) => {
     const worker = { id: `w${++counter}`, status: "running", runner: "claude", verdict: null, ...fields };
@@ -86,6 +86,7 @@ function setup({ fragments = [web], cap = 10, files, plannerOut } = {}) {
       return make({ name: "integ", node: nodeId }); },
     startFragmentPlanner: (l, run, fragment, nodeId) => { calls.planner.push({ fragment: fragment.name, nodeId });
       return plannerOut || make({ name: "planner", node: nodeId }); },
+    resumeFragmentPlanner: (l, run, fragment, stopped) => { calls.resume.push(stopped.map((w) => w.id)); return resumeOut; },
     stopWorker: (l, w) => { calls.stopped.push(w.id); w.status = "stopped"; },
     completeRun: (l, run) => calls.completed.push(run.id),
   };
@@ -341,4 +342,85 @@ test("a fragment without entry nodes fails at once with its reason", () => {
   assert.equal(run.verdict, "fail");
   assert.deepEqual(ctx.calls.completed, [run.id]);
   assert.match(run.lastRunText, /Reason: the fragment has no entry nodes/);
+});
+
+// A planner fragment: the planner member and one more member (an instance that the planner started).
+function plannerSetup(options) {
+  const ctx = setup({ fragments: [lead], ...options });
+  const run = start(ctx);
+  const fragment = run.fragments.lead;
+  const planner = member(ctx, fragment.planner);
+  Object.assign(planner, { fragmentRun: run.id, fragmentScope: fragment.scope, fragmentEntry: "slot--app--lead--lead" });
+  const other = { id: "o1", name: "other", status: "running", runner: "claude", fragmentRun: run.id,
+    fragmentScope: fragment.scope, fragmentEntry: "slot--app--lead--lead", startedBy: planner.id };
+  ctx.line.workers.set(other.id, other);
+  fragment.members.push(other.id);
+  return { ...ctx, run, fragment, planner, other };
+}
+
+test("the planner of a fragment is recorded, saved and restored; a run without the field gets null", () => {
+  const ctx = plannerSetup();
+  assert.equal(ctx.fragment.planner, ctx.planner.id);
+  const saved = JSON.parse(JSON.stringify(serializeFragmentRun(ctx.run)));
+  assert.equal(restoreFragmentRun(saved, "L1").fragments.lead.planner, ctx.planner.id);
+  delete saved.fragments.lead.planner;
+  assert.equal(restoreFragmentRun(saved, "L1").fragments.lead.planner, null);
+});
+
+test("a planner that ends without conclude fails the fragment with the exact reason", () => {
+  for (const status of ["failed", "timeout", "stopped"]) {
+    const ctx = plannerSetup();
+    ctx.planner.status = status;
+    ctx.runtime.memberEnded(ctx.line, ctx.planner);
+    assert.equal(ctx.fragment.status, "fail");
+    assert.equal(ctx.fragment.reason, `the fragment planner ended ${status} without conclude`);
+    assert.equal(ctx.run.verdict, "fail");
+  }
+});
+
+test("a planner turn that ends normally changes nothing", () => {
+  const ctx = plannerSetup();
+  for (const status of ["completed", "done", "idle"]) {
+    ctx.planner.status = status;
+    ctx.runtime.memberEnded(ctx.line, ctx.planner);
+  }
+  assert.equal(ctx.fragment.status, "running");
+});
+
+test("another member that fails in a planner fragment does not fail it", () => {
+  const ctx = plannerSetup();
+  ctx.other.status = "failed";
+  ctx.runtime.memberEnded(ctx.line, ctx.other);
+  assert.equal(ctx.fragment.status, "running");
+  assert.equal(ctx.fragment.reason, null);
+});
+
+test("a delivery to the parent does not end a planner fragment; conclude does", () => {
+  const ctx = plannerSetup();
+  deliver(ctx, ctx.run, ctx.other, "done");
+  deliver(ctx, ctx.run, ctx.planner, "pass");
+  assert.equal(ctx.fragment.status, "running");
+  assert.equal(ctx.fragment.results.length, 2);
+  ctx.runtime.concludeFragment(ctx.line, ctx.run, "lead", { verdict: "pass", summary: "docs complete" });
+  assert.equal(ctx.fragment.status, "pass");
+  assert.equal(ctx.run.verdict, "pass");
+  assert.equal(ctx.fragment.results.at(-1).text, "docs complete");
+});
+
+test("recoverAfterLoad resumes the planner and does not fail its fragment", () => {
+  const ctx = plannerSetup();
+  ctx.planner.status = "stopped";
+  ctx.other.status = "stopped";
+  ctx.runtime.recoverAfterLoad(ctx.line);
+  assert.deepEqual(ctx.calls.resume, [["o1"]]);
+  assert.equal(ctx.fragment.status, "running");
+  assert.equal(ctx.run.status, "running");
+});
+
+test("recoverAfterLoad fails a planner fragment when the planner cannot resume", () => {
+  const error = "the router restarted before the fragment planner had a session";
+  const ctx = plannerSetup({ resumeOut: { ok: false, error } });
+  ctx.runtime.recoverAfterLoad(ctx.line);
+  assert.equal(ctx.fragment.status, "fail");
+  assert.equal(ctx.fragment.reason, error);
 });

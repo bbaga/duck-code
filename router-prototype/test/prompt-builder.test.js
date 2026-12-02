@@ -215,3 +215,58 @@ test("the planner prompt of a line without fragments does not change", () => {
   const snap = { commit: "abc", detectedAt: "now", fragments: [], problems: [{ rule: "F1", file: "x", message: "m" }] };
   assert.ok(build({ ...line, repoFragments: { app: snap } }).includes("## Repository fragments"));
 });
+
+// The protocol section of a fragment planner (instance path, scope of the caller).
+const { protocolSection, fragmentPlannerRouterValues } = require("../prompt-builder");
+const fragmentGraph = () => {
+  const cat = loadBuiltinPipeline("default", fs, root);
+  const types = cat.types;
+  const edge = (from, to, interactions, fragmentScope) => ({ from, to, interactions,
+    ...(fragmentScope ? { fragmentScope } : {}) });
+  const { loadInteraction } = require("../interactions");
+  const conclude = loadInteraction(path.join(root, "interactions", "conclude"), (f) => fs.readFileSync(f, "utf8"),
+    { builtIn: true });
+  return { ...cat, interactions: { ...cat.interactions, conclude },
+    nodes: { ...cat.nodes,
+      "f--lead": { type: "planner", fragment: { scope: "f", slot: "slot", node: "lead" } },
+      "f--impl": { type: "backend-implementor", fragment: { scope: "f", slot: "slot", node: "impl" } } },
+    types,
+    edges: [...cat.edges,
+      edge("f--lead", "f--impl", ["start", "feedback"], "f"),
+      edge("f--lead", "slot", ["conclude"], "f")] };
+};
+
+test("protocolSection without instanceId keeps the line text for the planner", () => {
+  const text = protocolSection(graph, graph.start, "http://localhost:7788", "line-9");
+  assert.ok(text.includes("If the router answers 409 \"plan not approved\", stop and wait for PLAN APPROVED."));
+  assert.ok(text.includes("curl -s -X POST http://localhost:7788/api/protocol/lines/line-9/interactions/start \\"));
+  assert.ok(!text.includes("/instances/"));
+  assert.equal(text, protocolSection(graph, graph.start, "http://localhost:7788", "line-9", {}));
+});
+
+test("protocolSection with instanceId: instance path, no plan approval, conclude without 'to', own scope only", () => {
+  const g = fragmentGraph();
+  g.nodes.slot = { type: "backend-implementor" };
+  const text = protocolSection(g, "f--lead", "http://localhost:7788", "line-9", { instanceId: "inst-1" });
+  const base = "http://localhost:7788/api/protocol/lines/line-9/instances/inst-1/interactions";
+  assert.ok(text.includes(`curl -s -X POST ${base}/conclude \\`));
+  assert.ok(text.includes(`${base}/start`));
+  assert.ok(!text.includes("plan not approved"));
+  const conclude = text.split("\n\n").find((part) => part.startsWith("### conclude"));
+  assert.ok(conclude, "conclude has the heading without a node");
+  assert.ok(!conclude.includes('"to"'));
+  assert.ok(conclude.includes('"verdict":"<verdict>"'));
+  assert.ok(!text.includes("node 'backend-impl'"), "no node of the line");
+  assert.ok(text.includes("node 'f--impl'"));
+});
+
+test("fragmentPlannerRouterValues gives the protocol of the instance and no fragment list", () => {
+  const g = fragmentGraph();
+  g.nodes.slot = { type: "backend-implementor" };
+  const rv = fragmentPlannerRouterValues({ line, nodeId: "f--lead", port: PORT, workerCap: WORKER_CAP, graph: g,
+    instanceId: "inst-1" });
+  assert.deepEqual(Object.keys(rv).sort(), ["line", "node", "pipeline", "protocol", "router"]);
+  assert.ok(rv.protocol.includes("/instances/inst-1/interactions/"));
+  assert.ok(!rv.protocol.includes("## Repository fragments"));
+  assert.throws(() => fragmentPlannerRouterValues({ line, nodeId: "f--lead", port: PORT, workerCap: 1, graph: g }), /instance id/);
+});
