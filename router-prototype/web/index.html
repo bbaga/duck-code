@@ -1379,7 +1379,7 @@ window.addEventListener("DOMContentLoaded", () => {
       pipeMsg.classList.toggle("ok", !!ok);
     };
     const pipeForm = createPipelineForm("lp-" + line.id, nodeRowsFromGraphView(line.graph));
-    pipeForm.setDefaults(line.defaultNodeSettings || null);
+    applyFormSettings(pipeForm, line.defaultNodeSettings, line.effectiveNodeSettings);
     const pipeBtns = document.createElement("div");
     pipeBtns.className = "pipeBtns";
     const pipeSave = document.createElement("button");
@@ -2112,6 +2112,12 @@ window.addEventListener("DOMContentLoaded", () => {
     };
   }
 
+  // Fill the defaults and the inherited-value tags of a line form together.
+  function applyFormSettings(form, defaults, effective) {
+    form.setDefaults(defaults || null);
+    form.setInherited(effective || null);
+  }
+
   // Take the graph and the settings of a line from an API answer or a "pipeline" event.
   function applyPipelineState(st, data) {
     if (data.graph) st.pipeGraph = data.graph;
@@ -2120,8 +2126,7 @@ window.addEventListener("DOMContentLoaded", () => {
     st.defaultNodeSettings = data.defaultNodeSettings || null;
     renderPipelineGraph(st);
     renderGraph(st);
-    st.pipeForm.setDefaults(st.defaultNodeSettings);
-    st.pipeForm.setInherited(st.effectiveNodeSettings);
+    applyFormSettings(st.pipeForm, st.defaultNodeSettings, st.effectiveNodeSettings);
     if (st.pipeSwitch) st.pipeSwitch.graphChanged();
   }
 
