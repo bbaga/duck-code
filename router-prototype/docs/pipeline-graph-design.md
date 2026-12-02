@@ -550,8 +550,12 @@ Short rules, as the code does them:
   `fragment-check-missing`, `fragment-check-running` and `fragment-check-fail`.
   The `accept` answer has a warning that names the slot.
 - A fragment implementor enters the integration when its run is not
-  superseded and has PASS on the latest run of its source. It merges after its
-  source. The integration node of a fragment has the branch
+  superseded, validated the latest run of its source, and has PASS. The router
+  skips it with no blocker when its run is superseded or stale (its run
+  validated an older run of the source, for example before a rework). The
+  blocker `fragment-member-not-passed` stays for a run on the latest source
+  run that has no PASS, or a missing run chain. The slot gate protects the
+  source. A member merges after its source. The integration node of a fragment has the branch
   `integration/fragint-<8 run id>-<8 id>`.
 - An expanded node uses the `defaults` prompt of its own fragment in place of
   the line `defaults` prompt.

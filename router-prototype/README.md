@@ -579,16 +579,27 @@ The line integration (`integrationSelection`) reads the fragment runs.
   required script checks.
 - A fragment implementor (a member) enters the line integration only when all
   of these are true. Its source is included. No run in its chain of runs is
-  `superseded`. The top run is `completed` with the verdict `pass`, and it
-  validates the latest run of its source. The member is `completed`.
-  - The router skips a member whose run is superseded, or whose source is not
-    included. It gives no blocker.
+  `superseded`. The top run validated the latest run of its source. The top
+  run is `completed` with the verdict `pass`. The member is `completed`.
+  - The router skips a member with no blocker when its run is superseded, when
+    its source is not included, or when the member is stale. A member is stale
+    when its top run validated an older run of its source. A completed run is
+    never superseded, so the stale rule covers the work after a rework.
   - Else the member is blocked with the reason `fragment-member-not-passed`.
+    This happens when the top run validated the latest run of the source and
+    has no PASS (it runs, it has FAIL, or the member is not completed). It
+    also happens when the chain of runs is missing.
     The text is `fragment implementor '<name>' (<id>) belongs to fragment run
     '<run name>' that has no PASS on the latest run of '<source name>'`. The
     router shows this text. The shorter text `belongs to a fragment run that
     has no PASS on the latest run of its source` is only the generic
     reason text.
+  - The source stays protected. If the slot did not run on the latest run of
+    the source, the slot gate blocks the source with `fragment-check-missing`.
+  - Example: the source is reworked. Run 1 of the slot validated the old run of
+    the source. Its member `<source>-<fragment>-<node>` is stale and the router
+    skips it. Run 2 validates the new run and has PASS. Its member
+    `<source>-<fragment>-<node>-2` enters the integration after the source.
   - A member merges after its source and after the included members that it
     builds on. The other workers keep their order.
 - The integration node of a fragment is started with the run id. It selects the
