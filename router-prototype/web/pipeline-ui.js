@@ -403,10 +403,15 @@
 
   const GRAPH_GEOMETRY = { nodeWidth: 190, nodeHeight: 68, columnGap: 190, rowGap: 26, margin: 20, lane: 17 };
 
-  function layoutGraph(graph) {
+  // The main layout. opts.origin = { x, y } replaces the margin as the top left corner.
+  // opts.sizes = { <id>: { width, height } } gives a node its own size (a slot node
+  // takes the size of its fragment groups). Without opts the layout is the plain grid.
+  function layoutMain(graph, opts = {}) {
     const ids = graph && graph.nodes ? Object.keys(graph.nodes) : [];
     if (!ids.length) return { nodes: [], edges: [], width: 0, height: 0 };
     const G = GRAPH_GEOMETRY;
+    const ox = opts.origin ? opts.origin.x : G.margin, oy = opts.origin ? opts.origin.y : G.margin;
+    const sizes = opts.sizes || {};
     const edges = Array.isArray(graph.relations) ? graph.relations : [];
     const columns = graph.columns || {}, rowsOf = graph.rows || {};
     const nextRow = {};
@@ -414,7 +419,8 @@
       const column = Number.isInteger(columns[id]) ? columns[id] : 0;
       const row = Number.isInteger(rowsOf[id]) ? rowsOf[id] : (nextRow[column] || 0);
       nextRow[column] = Math.max(nextRow[column] || 0, row + 1);
-      return { ...graph.nodes[id], id, column, row, width: G.nodeWidth, height: G.nodeHeight };
+      const size = sizes[id] || {};
+      return { ...graph.nodes[id], id, column, row, width: size.width || G.nodeWidth, height: size.height || G.nodeHeight };
     });
     const byId = Object.fromEntries(nodes.map((n) => [n.id, n]));
 
@@ -425,13 +431,20 @@
       (b.column > a.column ? forward : back).push({ edge, index, a, b });
     });
     const skips = forward.filter((e) => e.b.column - e.a.column > 1);
-    const originY = G.margin + (skips.length ? skips.length * G.lane + 8 : 0);
+    const originY = oy + (skips.length ? skips.length * G.lane + 8 : 0);
     const maxRows = Math.max(...nodes.map((n) => n.row)) + 1;
+    // A column is as wide as its widest node, a row as high as its highest node.
+    const columnWidth = {}, rowHeight = {};
     for (const n of nodes) {
-      n.x = G.margin + n.column * (G.nodeWidth + G.columnGap);
-      n.y = originY + n.row * (G.nodeHeight + G.rowGap);
+      columnWidth[n.column] = Math.max(columnWidth[n.column] || G.nodeWidth, n.width);
+      rowHeight[n.row] = Math.max(rowHeight[n.row] || G.nodeHeight, n.height);
     }
-    const boxesBottom = originY + maxRows * G.nodeHeight + (maxRows - 1) * G.rowGap;
+    const columnX = {}, rowY = {};
+    let nextX = ox, nextY = originY;
+    for (let c = 0; c <= Math.max(...nodes.map((n) => n.column)); c++) { columnX[c] = nextX; nextX += (columnWidth[c] || G.nodeWidth) + G.columnGap; }
+    for (let r = 0; r < maxRows; r++) { rowY[r] = nextY; nextY += (rowHeight[r] || G.nodeHeight) + G.rowGap; }
+    for (const n of nodes) { n.x = columnX[n.column]; n.y = rowY[n.row]; }
+    const boxesBottom = nextY - G.rowGap;
     const out = new Array(edges.length);
     let maxX = Math.max(...nodes.map((n) => n.x + n.width));
     // Relations between the same two nodes share one path: each next label moves down one line.
@@ -443,7 +456,7 @@
       sameEnds[ends] = (sameEnds[ends] || 0) + 1;
       const style = item.edge.kind === "interaction" ? choreoStyle(item.edge) : "";
       out[item.index] = { from: item.edge.from, to: item.edge.to, kind: item.edge.kind, style,
-        label: (item.edge.interactions || []).length === 1 && CHOREO_LABELS[style] || item.edge.label || "",
+        label: !item.edge.port && (item.edge.interactions || []).length === 1 && CHOREO_LABELS[style] || item.edge.label || "",
         dashed: item.edge.dashed === true || style === "rework", path, points, labelX, labelY };
     };
     const pathOf = (pts) => "M" + pts.map(([x, y]) => x + " " + y).join(" L");
@@ -461,7 +474,7 @@
     // Forward edges that skip columns: over the top, through the gaps between columns.
     skips.forEach((item, k) => {
       const { a, b } = item;
-      const laneY = G.margin + k * G.lane;
+      const laneY = oy + k * G.lane;
       const x1 = a.x + a.width, y1 = a.y + a.height / 2, x2 = b.x, y2 = b.y + b.height / 2;
       const gx1 = x1 + 14 + k * 6, gx2 = x2 - 14 - k * 6;
       const pts = [[x1, y1], [gx1, y1], [gx1, laneY], [gx2, laneY], [gx2, y2], [x2, y2]];
@@ -494,6 +507,194 @@
     return { nodes, edges: out, width: Math.ceil(maxX + G.margin), height: Math.ceil(lastLane + G.margin) };
   }
 
+  // ---- Repository fragments: sub-graphs inside a dashed "external" boundary ----
+
+  const FRAG = { pad: 16, head: 44, gutter: 30, gap: 14, lane: 10, charWidth: 6.6, emptyWidth: 270 };
+  const isSlotNode = (node) => !!node && node.runner === "fragment";
+  const fragmentHeader = (group) => "external · " + group.repo + " · " + (group.file || group.name);
+  const fragmentScopeText = (group) => "scope: " + (group.scopePath ? group.scopePath : "whole repo");
+
+  function validGroups(graph) {
+    const list = graph && Array.isArray(graph.fragmentGroups) ? graph.fragmentGroups : [];
+    return list.filter((g) => g && typeof g.scope === "string" && Array.isArray(g.nodes));
+  }
+
+  // The interaction relation of a graph edge, in the shape of the server relations.
+  function edgeRelation(edge) {
+    const names = Array.isArray(edge.interactions) ? edge.interactions : [];
+    const kinds = edge.kinds || {};
+    return { from: edge.from, to: edge.to, kind: "interaction", label: edge.port || names.join(", "),
+      interactions: [...names], port: !!edge.port,
+      dashed: names.length > 0 && names.every((n) => kinds[n] && kinds[n].trigger === "complete") };
+  }
+
+  // The server relations of the line miss the port of a slot edge: put it in as the label.
+  function withPorts(graph) {
+    const ported = (graph.edges || []).filter((e) => e.port && e.fragmentScope === undefined);
+    if (!ported.length || !Array.isArray(graph.relations)) return graph;
+    const used = new Set();
+    const relations = graph.relations.map((rel) => {
+      if (rel.kind !== "interaction") return rel;
+      const at = ported.findIndex((e, k) => !used.has(k) && e.from === rel.from && e.to === rel.to);
+      if (at < 0) return rel;
+      used.add(at);
+      return { ...rel, label: ported[at].port, port: true };
+    });
+    return { ...graph, relations };
+  }
+
+  // The relations between the member nodes of one group: its interaction edges, checks and after.
+  function groupRelations(graph, group) {
+    const members = new Set(group.nodes);
+    const relations = [];
+    for (const edge of graph.edges || []) {
+      if (edge.fragmentScope === group.scope && members.has(edge.from) && members.has(edge.to)) relations.push(edgeRelation(edge));
+    }
+    for (const id of group.nodes) {
+      const node = graph.nodes[id] || {};
+      for (const from of node.checks || []) if (members.has(from)) relations.push({ from, to: id, kind: "checks", label: "checks" });
+      for (const from of node.after || []) if (members.has(from)) relations.push({ from, to: id, kind: "after", label: "after PASS" });
+    }
+    return relations;
+  }
+
+  // Columns of the members: the longest path from the entry nodes. A relation that closes
+  // a loop is a back edge and does not count. A planner stands alone in column 0.
+  function groupColumns(group, relations) {
+    const next = Object.fromEntries(group.nodes.map((id) => [id, []]));
+    for (const r of relations) if (r.from !== r.to) next[r.from].push(r.to);
+    const state = {}, order = [], back = new Set();
+    const visit = (id) => {
+      state[id] = 1;
+      for (const to of next[id]) {
+        if (state[to] === 1) back.add(id + "\u0000" + to);
+        else if (!state[to]) visit(to);
+      }
+      state[id] = 2;
+      order.push(id);
+    };
+    for (const id of [...(group.entry || []), ...group.nodes]) if (next[id] && !state[id]) visit(id);
+    const columns = Object.fromEntries(group.nodes.map((id) => [id, 0]));
+    for (const id of order.reverse()) {
+      for (const to of next[id]) if (!back.has(id + "\u0000" + to)) columns[to] = Math.max(columns[to], columns[id] + 1);
+    }
+    if (group.planner && columns[group.planner] !== undefined) {
+      for (const id of group.nodes) columns[id] = id === group.planner ? 0 : columns[id] + 1;
+    }
+    return columns;
+  }
+
+  // The layout of a graph view that has fragment groups. It sizes each slot node to the
+  // stack of its groups, so the edges of the slot meet the boundary: edges into the slot end
+  // at its left side, port edges leave its right side.
+  function layoutWithFragments(graph, groups) {
+    const G = GRAPH_GEOMETRY;
+    const bySlot = new Map();
+    for (const group of groups) bySlot.set(group.slot, [...(bySlot.get(group.slot) || []), group]);
+    const measured = new Map();
+    const measure = (group) => {
+      if (!measured.has(group.scope)) { const b = buildGroup(group, 0, 0); measured.set(group.scope, { width: b.box.width, height: b.box.height }); }
+      return measured.get(group.scope);
+    };
+    const sizesOf = (nodes) => {
+      const sizes = {};
+      for (const [id, node] of Object.entries(nodes)) {
+        if (!isSlotNode(node)) continue;
+        const stack = bySlot.get(id);
+        if (!stack) { sizes[id] = { width: FRAG.emptyWidth, height: G.nodeHeight }; continue; }
+        const boxes = stack.map(measure);
+        sizes[id] = { width: Math.max(...boxes.map((b) => b.width)),
+          height: boxes.reduce((sum, b) => sum + b.height, 0) + FRAG.gap * (boxes.length - 1) };
+      }
+      return sizes;
+    };
+    const placeStack = (slot, out) => {
+      let y = slot.y;
+      slot.hasGroups = true;
+      for (const group of bySlot.get(slot.id)) { y += buildGroup(group, slot.x, y, out).box.height + FRAG.gap; }
+    };
+    // One group at (x, y). Its nodes, edges and nested groups go into `out` when given.
+    function buildGroup(group, x, y, out) {
+      const nodes = Object.fromEntries(group.nodes.filter((id) => graph.nodes[id]).map((id) => [id, graph.nodes[id]]));
+      const relations = groupRelations(graph, group);
+      const sub = layoutMain({ nodes, relations, columns: groupColumns(group, relations), start: (group.entry || [])[0] },
+        { origin: { x: x + FRAG.pad, y: y + FRAG.head + FRAG.pad }, sizes: sizesOf(nodes) });
+      // Edges to "parent" run under the content, in lanes inside the boundary.
+      const parentEdges = (graph.edges || []).filter((e) => e.fragmentScope === group.scope && e.to === group.slot
+        && group.nodes.includes(e.from));
+      const headerWidth = Math.max(fragmentHeader(group).length, fragmentScopeText(group).length) * FRAG.charWidth + 2 * FRAG.pad;
+      const hasNodes = sub.nodes.length > 0;
+      const box = { x, y,
+        width: Math.ceil(Math.max(headerWidth, hasNodes ? sub.width - G.margin - x + FRAG.gutter : 0)),
+        height: (hasNodes ? sub.height - G.margin - y : FRAG.head + FRAG.pad) + FRAG.pad + parentEdges.length * FRAG.lane };
+      if (!out) return { box };
+      out.boundaries.push({ scope: group.scope, slot: group.slot, repo: group.repo, name: group.name, file: group.file,
+        scopePath: group.scopePath, depth: group.depth, parentScope: group.parentScope, planner: group.planner || null,
+        header: fragmentHeader(group), scopeText: fragmentScopeText(group), ...box });
+      const byId = {};
+      for (const n of sub.nodes) {
+        byId[n.id] = n;
+        if (bySlot.has(n.id)) n.hasGroups = true;
+        out.nodes.push({ ...n, scope: group.scope });
+      }
+      sub.edges.forEach((e) => out.edges.push(e && { ...e, scope: group.scope }));
+      // An edge to "parent" (the slot) ends on the right inner side of the boundary.
+      const lanesTop = sub.height - G.margin + FRAG.lane;
+      parentEdges.forEach((edge, k) => {
+        const a = byId[edge.from];
+        if (!a) return;
+        const x1 = a.x + a.width, y1 = a.y + a.height / 2, x2 = x + box.width, laneY = lanesTop + k * FRAG.lane;
+        const gx = x1 + 14 + k * 6;
+        const style = choreoStyle(edge), rel = edgeRelation(edge), points = [[x1, y1], [gx, y1], [gx, laneY], [x2, laneY]];
+        out.edges.push({ from: edge.from, to: group.slot, kind: "interaction", style, parent: true, scope: group.scope,
+          label: rel.interactions.length === 1 && CHOREO_LABELS[style] || rel.label, dashed: rel.dashed || style === "rework",
+          path: "M" + points.map(([px, py]) => px + " " + py).join(" L"), points, labelX: (gx + x2) / 2, labelY: laneY - 7 });
+      });
+      for (const n of sub.nodes) if (bySlot.has(n.id)) placeStack(n, out);
+      return { box };
+    }
+
+    const mainNodes = Object.fromEntries(Object.entries(graph.nodes).filter(([, node]) => !node.fragment));
+    const main = layoutMain({ ...withPorts(graph), nodes: mainNodes }, { sizes: sizesOf(mainNodes) });
+    const out = { nodes: [...main.nodes], edges: [...main.edges], boundaries: [] };
+    for (const n of main.nodes) if (bySlot.has(n.id)) placeStack(n, out);
+    for (const n of main.nodes) if (isSlotNode(n) && !n.hasGroups) n.noFragments = true;
+    const right = Math.max(main.width, ...out.boundaries.map((b) => b.x + b.width + G.margin));
+    const bottom = Math.max(main.height, ...out.boundaries.map((b) => b.y + b.height + G.margin));
+    return { ...out, width: Math.ceil(right), height: Math.ceil(bottom) };
+  }
+
+  function layoutGraph(graph) {
+    const groups = validGroups(graph);
+    if (groups.length) return layoutWithFragments(graph, groups);
+    const nodes = graph && graph.nodes || {};
+    const sizes = {};
+    for (const [id, node] of Object.entries(nodes)) if (isSlotNode(node)) sizes[id] = { width: FRAG.emptyWidth, height: GRAPH_GEOMETRY.nodeHeight };
+    const layout = layoutMain(graph && withPorts(graph), { sizes });
+    for (const n of layout.nodes) if (isSlotNode(n)) n.noFragments = true;
+    return layout;
+  }
+
+  // The live state of the nodes `ids` from the worker list. A worker belongs to a node by
+  // worker.node. Result per node with a worker: { state: "running" | "completed" | "failed" | "",
+  // rounds, text }. The last worker of a node gives the state; rounds is the highest rework round.
+  function fragmentMemberStates(workers, ids) {
+    const list = Array.isArray(workers) ? workers.filter((w) => w && typeof w === "object") : [];
+    const out = {};
+    for (const id of ids) {
+      const own = list.filter((w) => w.node === id);
+      // Rework rounds sit on the head worker of a chain, by node id.
+      const rounds = Math.max(0, ...list.map((w) => (w.reworkRounds && Number(w.reworkRounds[id])) || 0));
+      if (!own.length && !rounds) continue;
+      const last = own[own.length - 1] || {};
+      const state = last.status === "running" ? "running" : last.status === "failed" || last.verdict === "fail" ? "failed"
+        : last.status === "completed" ? "completed" : "";
+      out[id] = { state, rounds, text: [{ running: "running", completed: "pass", failed: "fail" }[state],
+        rounds ? "rework " + rounds : ""].filter(Boolean).join(" · ") };
+    }
+    return out;
+  }
+
   // One form row per node of a resolved pipeline (GET /api/pipelines/:name `resolved`),
   // in file order: { id, type, title, maxContext }. Empty for a pipeline that did not resolve.
   function nodeRowsFromResolved(resolved) {
@@ -524,8 +725,21 @@
     const fresh = new Set(Array.isArray(graph.freshNodes) ? graph.freshNodes : []);
     return Object.entries(graph.nodes).map(([id, node]) => {
       const row = { id, type: node.type, title: id + " (" + node.type + ")", maxContext: !fresh.has(id) };
+      // A fragment node shows its own name under a header of its group: "<repo> · <fragment name>".
+      if (node.fragment) Object.assign(row, { title: node.fragment.node + " (" + node.type + ")",
+        group: node.fragment.scope, groupTitle: node.fragment.repo + " · " + node.fragment.name });
       return node.runner === "script" ? scriptRow(row, node) : row;
     });
+  }
+
+  // The source tags of a settings row: from the "inherited" field of its effective settings, a
+  // string ("fragment", "parent" or "default") or an object { field: source }. No field, no tags.
+  function inheritedTags(settings) {
+    const inherited = settings && settings.inherited;
+    if (typeof inherited === "string" && inherited) return [inherited];
+    if (!inherited || typeof inherited !== "object") return [];
+    return Object.entries(inherited).filter(([, source]) => typeof source === "string" && source)
+      .map(([field, source]) => field + ": " + source);
   }
 
   // Relation kinds the graph draws, in legend order. A hidden kind removes only its
@@ -1545,7 +1759,7 @@
     isFreshSessionNode,
     nodeRowsFromResolved,
     defaultOptionLabels,
-    layoutGraph, choreoStyle, edgeClassName, isWaitNode,
+    layoutGraph, fragmentMemberStates, inheritedTags, choreoStyle, edgeClassName, isWaitNode,
     scriptCwdText, GRAPH_KINDS, GRAPH_KINDS_KEY, loadGraphKinds, buildKindLegend, scriptNodeLine,
     GRAPH_GEOMETRY,
     nodeRowsFromGraphView,

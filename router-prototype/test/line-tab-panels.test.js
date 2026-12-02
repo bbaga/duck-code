@@ -48,3 +48,18 @@ test("return to Line re-opens a selected preview through renderGraph", () => {
   ui.setLineTab(st, "evidence"); assert.equal(st.previewPanel.hidden, true);
   ui.setLineTab(st, "line"); assert.equal(st.previewPanel.hidden, false); assert.equal(st.plan.hidden, false);
 });
+
+test("card creation and pipeline events both fill defaults and inherited tags", () => {
+  const calls = [];
+  const form = { setDefaults: (d) => calls.push(["defaults", d]), setInherited: (e) => calls.push(["inherited", e]) };
+  const helper = vm.runInNewContext(slice("  function applyFormSettings(", "  // Take the graph") + "\napplyFormSettings");
+  helper(form, undefined, { implementor: { model: { value: "x", inherited: "parent" } } });
+  assert.deepEqual(calls[0], ["defaults", null]);
+  assert.deepEqual(calls[1][1].implementor.model.inherited, "parent");
+  helper(form, null, undefined);
+  assert.equal(calls[3][1], null, "missing effective settings clear the tags");
+  const create = slice("    const pipeForm = createPipelineForm(\"lp-\"", "    const pipeBtns");
+  assert.match(create, /applyFormSettings\(pipeForm, line\.defaultNodeSettings, line\.effectiveNodeSettings\)/,
+    "the first load must call setInherited too");
+  assert.match(slice("  function applyPipelineState(", "  // "), /applyFormSettings\(st\.pipeForm/);
+});
