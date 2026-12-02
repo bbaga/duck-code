@@ -280,10 +280,11 @@ function integrationSelection(workers, graph = null, { repoFragments = {}, scope
       if (src && !src.fragmentRun && !included.includes(src)) return "skip";
       const source = byId.get(top.validates);
       const vs = top.validationSource;
-      const passed = source && vs && vs.runId === source.runGeneration
-        && vs.invocationId === source.lastCompletedInvocationId
-        && top.status === "completed" && top.verdict === "pass" && m.status === "completed";
-      result = passed ? "include" : "block";
+      const current = source && vs && vs.runId === source.runGeneration
+        && vs.invocationId === source.lastCompletedInvocationId;
+      // A run of an older source run is stale: skip it. The slot gate guards the source.
+      const passed = top.status === "completed" && top.verdict === "pass" && m.status === "completed";
+      result = !current ? "skip" : passed ? "include" : "block";
     } else if (!chain) result = "block";
     decided.set(m.id, result);
     if (result === "include") included.push(m);

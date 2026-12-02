@@ -372,15 +372,17 @@ test("fragment member: included on a PASS run of the latest source run, skipped 
   assert.deepEqual([ids(parentOld), parentOld.blockers], [["a"], []]);
 });
 
-test("fragment member: blocked on a FAIL run or a run of an older source run", () => {
+test("fragment member: blocked on a FAIL run of the latest source run", () => {
   const a = { ...noGate, acceptedRuns: [{ runId: 2, invocationId: "inv-a", by: "planner" }] };
   const m = memberOf("m1");
   const failed = select([a, m, runOfSource({ verdict: "fail" })]);
   assert.deepEqual(failed.blockers.map((b) => [b.workerId, b.reason]), [["m1", "fragment-member-not-passed"]]);
   assert.equal(failed.blockers[0].text,
     "fragment implementor 'm1' (m1) belongs to fragment run 'a-checks' that has no PASS on the latest run of 'a'");
+  // A run of an older source run is stale (D17): it is skipped with no blocker, see the rework tests below.
   const older = runOfSource({ validationSource: { workerId: "a", runId: 1, invocationId: "inv-old" } });
-  assert.deepEqual(select([a, m, older]).blockers.map((b) => b.reason), ["fragment-member-not-passed"]);
+  const stale = select([a, m, older]);
+  assert.deepEqual([ids(stale), stale.blockers], [["a"], []]);
 });
 
 test("fragment member: skipped without a second blocker when its source is blocked", () => {
@@ -439,4 +441,31 @@ test("prepareIntegrationWorkspace: a fragment branch based on the source head me
   const worktree = out.repos[0].worktreePath;
   for (const b of out.repos[0].branches) assert.equal(run(worktree, ["merge", "--no-edit", b.sha]).status, 0);
   assert.ok(fs.existsSync(path.join(worktree, "src.txt")) && fs.existsSync(path.join(worktree, "frag.txt")));
+});
+
+// The source completed invocation 2 after a rework. Run 1 checked invocation 1, run 2 checks invocation 2.
+const accepted2 = (extra = {}) => ({ ...noGate, acceptedRuns: [{ runId: 2, invocationId: "inv-a", by: "planner" }], ...extra });
+const staleRun = runOfSource({ id: "r1", name: "a-checks-1",
+  validationSource: { workerId: "a", runId: 1, invocationId: "inv-old" } });
+const newRun = (extra = {}) => runOfSource({ id: "r2", name: "a-checks-2", ...extra });
+
+test("fragment member: after a rework the member of the older run is skipped, the new member is included", () => {
+  const old = memberOf("m1");
+  const fresh = memberOf("m2", { fragmentRun: "r2" });
+  const out = select([old, fresh, accepted2(), staleRun, newRun()]);
+  assert.deepEqual([ids(out), out.blockers], [["a", "m2"], []]);
+});
+
+test("fragment member: with no slot run for the latest source run the slot gate blocks the source only", () => {
+  const source = apiWith({ acceptedRuns: [{ runId: 2, invocationId: "inv-a", by: "planner" }] });
+  const out = select([memberOf("m1"), source, staleRun]);
+  assert.deepEqual(out.blockers.map((b) => [b.workerId, b.reason]), [["a", "fragment-check-missing"]]);
+  assert.deepEqual(out.included, []);
+});
+
+test("fragment member: a FAIL run of the latest source run still blocks its member after a rework", () => {
+  const out = select([memberOf("m1"), memberOf("m2", { fragmentRun: "r2" }), accepted2(), staleRun,
+    newRun({ verdict: "fail" })]);
+  assert.deepEqual(out.blockers.map((b) => [b.workerId, b.reason]), [["m2", "fragment-member-not-passed"]]);
+  assert.deepEqual(ids(out), ["a"]);
 });
