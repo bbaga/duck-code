@@ -8,7 +8,8 @@ const { loadNodeType, resolveTypes } = require("../node-types");
 const { loadInteraction } = require("../interactions");
 const { parseFragment } = require("../repo-fragments");
 const { loadBuiltinPipeline, expandFragmentSlots } = require("../line-graph");
-const { createFragmentRuntime, serializeFragmentRun, restoreFragmentRun } = require("../fragment-runtime");
+const { createFragmentRuntime, serializeFragmentRun, restoreFragmentRun, serializePendingWakes,
+  restorePendingWakes } = require("../fragment-runtime");
 
 const ROOT = path.join(__dirname, "..");
 const read = (p) => fs.readFileSync(p, "utf8");
@@ -423,4 +424,34 @@ test("recoverAfterLoad fails a planner fragment when the planner cannot resume",
   ctx.runtime.recoverAfterLoad(ctx.line);
   assert.equal(ctx.fragment.status, "fail");
   assert.equal(ctx.fragment.reason, error);
+});
+
+test("adoptMember sets the five member fields and adds the member to its fragment", () => {
+  const ctx = plannerSetup();
+  const worker = { id: "n1", name: "impl-1", node: "slot--app--lead--impl", status: "running" };
+  ctx.line.workers.set(worker.id, worker);
+  assert.equal(ctx.runtime.adoptMember(ctx.line, ctx.run, "lead", worker, ctx.planner.id), true);
+  assert.deepEqual([worker.fragmentRun, worker.fragmentScope, worker.fragmentEntry, worker.fragmentNode, worker.startedBy],
+    [ctx.run.id, ctx.fragment.scope, ctx.planner.node, "impl", ctx.planner.id]);
+  assert.ok(ctx.fragment.members.includes("n1"));
+  ctx.runtime.adoptMember(ctx.line, ctx.run, "lead", worker, ctx.planner.id);
+  assert.equal(ctx.fragment.members.filter((id) => id === "n1").length, 1, "no double entry");
+});
+
+test("adoptMember refuses a fragment or a planner that does not exist", () => {
+  const ctx = plannerSetup();
+  const worker = { id: "n2", node: "slot--app--lead--impl" };
+  assert.equal(ctx.runtime.adoptMember(ctx.line, ctx.run, "none", worker, ctx.planner.id), false);
+  assert.equal(ctx.runtime.adoptMember(ctx.line, ctx.run, "lead", worker, "missing"), false);
+  assert.equal(worker.startedBy, undefined);
+});
+
+test("the wake queue of a planner is saved and restored; bad values are dropped", () => {
+  assert.deepEqual(serializePendingWakes({ pendingWakes: ["a", "b"] }), { pendingWakes: ["a", "b"] });
+  assert.deepEqual(serializePendingWakes({ pendingWakes: [] }), {});
+  assert.deepEqual(serializePendingWakes({}), {});
+  assert.deepEqual(restorePendingWakes({ pendingWakes: ["a", 3, null, "b"] }), { pendingWakes: ["a", "b"] });
+  assert.deepEqual(restorePendingWakes({ pendingWakes: "x" }), {});
+  assert.deepEqual(restorePendingWakes(JSON.parse(JSON.stringify(serializePendingWakes({ pendingWakes: ["q"] })))),
+    { pendingWakes: ["q"] });
 });
