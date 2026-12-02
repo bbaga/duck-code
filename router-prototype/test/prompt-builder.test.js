@@ -270,3 +270,15 @@ test("fragmentPlannerRouterValues gives the protocol of the instance and no frag
   assert.ok(!rv.protocol.includes("## Repository fragments"));
   assert.throws(() => fragmentPlannerRouterValues({ line, nodeId: "f--lead", port: PORT, workerCap: 1, graph: g }), /instance id/);
 });
+
+test("gateLines names the fragment slot and keeps the output of a graph without a slot", () => {
+  const { gateLines } = require("../prompt-builder");
+  const base = { types: { impl: {}, slot: { runner: "fragment" } }, nodes: { api: { type: "impl" } } };
+  const before = gateLines(base, null);
+  const withSlot = { ...base, nodes: { ...base.nodes, a: { type: "impl" }, checks: { type: "slot", checks: ["api", "a"] } } };
+  assert.deepEqual(gateLines(withSlot, null), [
+    "Before integration, node 'checks' must PASS on the latest run of every instance of api, a whose change set touches a detected fragment.",
+  ]);
+  assert.deepEqual(before, []);
+  assert.deepEqual(gateLines(graph, null), gateLines(JSON.parse(JSON.stringify(graph)), null));
+});
