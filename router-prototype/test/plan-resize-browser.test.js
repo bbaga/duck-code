@@ -62,9 +62,14 @@ async function drag(page, handle, dy) {
   await page.mouse("mouseReleased", c.x, c.y + dy);
 }
 
-const inView = (page, el, box) => page.evaluate(`(() => { const e = ${el}; e.scrollIntoView();
+const inView = (page, el, box) => page.waitFor(`(() => { const e = ${el}; if (!e) return false; e.scrollIntoView();
   const r = e.getBoundingClientRect(), c = ${box}.getBoundingClientRect();
   return r.height > 0 && r.top >= c.top - 1 && r.bottom <= c.bottom + 1; })()`);
+// Focus a handle in one step: the wait for the element and the focus share one evaluate
+// call, so a re-render cannot replace the element between them. The element must be
+// rendered and visible when it takes the focus.
+const focusHandle = (page, el) => page.waitFor(`(() => { const e = ${el};
+  if (!e || e.hidden || e.offsetParent === null) return false; e.focus(); return document.activeElement === e; })()`);
 test("the plan handle resizes, persists, resets and keeps the chat reachable", async (t) => {
   const fx = await startDashboardFixture();
   let page = null;
@@ -79,7 +84,7 @@ test("the plan handle resizes, persists, resets and keeps the chat reachable", a
     const start = await height(page, PLAN_BOX);
     assert.ok(start <= 260);
 
-    await page.evaluate(`${HANDLE}.focus()`);
+    await focusHandle(page, HANDLE);
     for (let i = 0; i < 10; i++) await page.press("ArrowDown");
     assert.equal(await height(page, PLAN_BOX), start + 160);
 
@@ -88,17 +93,20 @@ test("the plan handle resizes, persists, resets and keeps the chat reachable", a
     assert.equal(await height(page, PLAN_BOX), start + 160);
     assert.ok(await page.evaluate(`localStorage.getItem(${JSON.stringify(KEY)})`));
 
-    await page.evaluate(`${HANDLE}.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`);
+    // One step: wait for the handle and send the dblclick in the same evaluate call,
+    // so a re-render after the reload cannot replace it between them.
+    await page.waitFor(`(() => { const e = ${HANDLE}; if (!e) return false;
+      e.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); return true; })()`);
     assert.ok(await height(page, PLAN_BOX) <= 260);
     assert.equal(await page.evaluate(`localStorage.getItem(${JSON.stringify(KEY)})`), null);
 
     // Maximum height: the chat box must stay reachable inside the card.
-    await page.evaluate(`${HANDLE}.focus()`);
+    await focusHandle(page, HANDLE);
     await page.press("ArrowUp");
     await page.evaluate("localStorage.setItem('" + KEY + "', '99999')");
     await page.evaluate("location.reload()");
     await page.waitFor(`!!${HANDLE} && ${PLAN_BOX}.getBoundingClientRect().height > 700`);
-    await page.evaluate(`${BOX}.scrollIntoView()`);
+    await page.waitFor(`(() => { const e = ${BOX}; if (!e) return false; e.scrollIntoView(); return true; })()`);
     const box = await page.evaluate(`(() => { const r = ${BOX}.getBoundingClientRect();
       return r.height > 0 && r.bottom > 0 && r.top < innerHeight; })()`);
     assert.ok(box, "chat input is reachable");
@@ -107,9 +115,9 @@ test("the plan handle resizes, persists, resets and keeps the chat reachable", a
     await page.evaluate("window.__approved = true");
     await page.waitFor(`${BODY}.parentNode.classList.contains('planDetails')`, { timeoutMs: 15000 });
     assert.equal(await page.evaluate(`${HANDLE}.parentNode === ${BODY}.parentNode`), true);
-    await page.evaluate("document.querySelector('.planDetails').open = true");
+    await page.waitFor(`(() => { const d = ${PLAN_DETAILS}; if (!d) return false; d.open = true; return true; })()`);
     const before = await height(page, BODY);
-    await page.evaluate(`${HANDLE}.focus()`);
+    await focusHandle(page, HANDLE);
     await page.press("ArrowUp");
     assert.ok(await height(page, BODY) < before);
     assert.deepEqual(await page.evaluate("window.__errs"), []);
@@ -147,10 +155,14 @@ test("at maximum plan height the prompt box and Send stay reachable in the card"
 test("the plan handle is hidden on other tabs and returns on the Line tab", async (t) => {
   await withPage(t, async (page) => {
     for (const name of ["Processes", "Evidence", "Pipeline"]) {
-      await page.evaluate(`${tabBtn(name)}.click()`);
+      // One step: click the tab and wait for the handle to leave the view in the same
+      // evaluate call, so the re-render of the tab switch cannot race the read.
+      await page.waitFor(`(() => { const b = ${tabBtn(name)}; if (!b) return false; b.click();
+        return ${HANDLE}.hidden || ${HANDLE}.offsetParent === null; })()`);
       assert.equal(await page.evaluate(`${HANDLE}.hidden || ${HANDLE}.offsetParent === null`), true, name);
     }
-    await page.evaluate(`${tabBtn("Line")}.click()`);
+    await page.waitFor(`(() => { const b = ${tabBtn("Line")}; if (!b) return false; b.click();
+      return !${HANDLE}.hidden && ${HANDLE}.offsetParent !== null; })()`);
     assert.equal(await page.evaluate(`!${HANDLE}.hidden && ${HANDLE}.offsetParent !== null`), true);
   });
 });
@@ -163,7 +175,7 @@ test("the pipeline and chat handles still resize and persist", async (t) => {
       // Seed a size above both minimums so every step moves the section.
       await page.evaluate(`localStorage.setItem('${key}', '300')`);
       await reload(page, `!!${handle} && ${PLAN_BOX}.getBoundingClientRect().height > 0`);
-      await page.evaluate(`${handle}.focus()`);
+      await focusHandle(page, handle);
       const start = await height(page, el);
       for (let i = 0; i < 5; i++) await page.press("ArrowDown");
       assert.equal(await height(page, el), start + 80, label);
@@ -175,13 +187,13 @@ test("the pipeline and chat handles still resize and persist", async (t) => {
 
 test("the saved plan height applies to the open Plan details after approval", async (t) => {
   await withPage(t, async (page) => {
-    await page.evaluate(`${HANDLE}.focus()`);
+    await focusHandle(page, HANDLE);
     for (let i = 0; i < 5; i++) await page.press("ArrowDown");
     const saved = await page.evaluate(`localStorage.getItem('${KEY}')`);
     assert.ok(saved);
     await page.evaluate("window.__approved = true");
     await page.waitFor(`${BODY}.parentNode.classList.contains('planDetails')`, { timeoutMs: 15000 });
-    await page.evaluate(`${PLAN_DETAILS}.open = true`);
+    await page.waitFor(`(() => { const d = ${PLAN_DETAILS}; if (!d) return false; d.open = true; return true; })()`);
     assert.equal(await page.evaluate(`parseFloat(getComputedStyle(${BODY}).maxHeight)`), Number(saved));
     assert.equal(await page.evaluate(`localStorage.getItem('${KEY}')`), saved);
   });

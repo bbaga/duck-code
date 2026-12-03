@@ -38,6 +38,10 @@ test("fragment editor: add a slot node, set its checks, connect pass and plain e
     const settle = () => page.evaluate("new Promise((r) => setTimeout(r, 300))");
     // A real mouse drag from one handle to another. The canvas box scrolls: measure both points until they stand still.
     const drag = async (from, to) => {
+      // A text-tab round trip keeps the old canvas in a hidden panel until the new one
+      // mounts: wait for the panel to be back, so the drag cannot measure the old,
+      // hidden canvas, whose rectangles are all zero and look stable.
+      await page.waitFor("!!document.querySelector('#panelVisual') && !document.querySelector('#panelVisual').hidden");
       await settle();
       await center(to);
       let a = null, b = null;
@@ -69,6 +73,23 @@ test("fragment editor: add a slot node, set its checks, connect pass and plain e
         await page.evaluate("new Promise((r) => setTimeout(r, 100))");
       }
       throw new Error("The text did not reach the expected state");
+    };
+    // Select an arrow. The text-tab round trip in editorText hides the visual panel, then
+    // remounts the canvas and resets the inspector only after a model call: the old, hidden
+    // panel stays clickable until then. So first wait for the fresh inspector (the pipeline
+    // panel shows only after the remount), then click and verify in one evaluate call, so a
+    // re-render cannot land between the wait and the click. A retry only selects the same
+    // arrow again, which the canvas allows.
+    const selectArrow = async (arrowSel, port) => {
+      await page.waitFor(`(() => { const h = document.querySelector('#inspectorHost h2');
+        return !!h && /^Pipeline/.test(h.textContent || ''); })()`);
+      await page.waitFor(`(() => {
+        const a = document.querySelector(${q(arrowSel)});
+        if (!a) return false;
+        a.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        const s = document.querySelector('#inspectorHost [data-k="arrow.port"]');
+        return !!s && s.value === ${q(port)};
+      })()`);
     };
     await page.setViewport(1280, 1000);
 
@@ -125,16 +146,19 @@ test("fragment editor: add a slot node, set its checks, connect pass and plain e
     await page.waitFor("document.querySelectorAll('#errors li').length === 0 && !document.getElementById('saveBtn').disabled");
 
     // The arrow panel shows the port. Change it to "fail", then back to "pass".
-    await page.evaluate("document.querySelector('[data-arrow=\"repo-checks.pass->planner:report\"]').dispatchEvent(new MouseEvent('click', { bubbles: true }))");
+    await selectArrow('[data-arrow="repo-checks.pass->planner:report"]', "pass");
     await page.waitFor("!!document.querySelector('#inspectorHost [data-k=\"arrow.port\"]')");
     assert.equal(await page.evaluate("document.querySelector('#inspectorHost [data-k=\"arrow.port\"]').value"), "pass");
     assert.deepEqual(await page.evaluate("[...document.querySelectorAll('#inspectorHost [data-k=\"arrow.port\"] option')].map((o) => o.value)"), ["none", "pass", "fail"]);
-    const setPort = (value) => page.evaluate(`(() => { const s = document.querySelector('#inspectorHost [data-k="arrow.port"]'); s.value = ${q(value)}; s.dispatchEvent(new Event('change')); })()`);
+    // One step again: a re-render can replace the select, so wait for it, set it and fire
+    // the change event in the same evaluate call.
+    const setPort = (value) => page.waitFor(`(() => { const s = document.querySelector('#inspectorHost [data-k="arrow.port"]');
+      if (!s) return false; s.value = ${q(value)}; s.dispatchEvent(new Event('change')); return true; })()`);
     await setPort("fail");
     await page.waitFor("!!document.querySelector('[data-arrow=\"repo-checks.fail->planner:report\"].sel')");
     await editorText((x) => /repo-checks\.fail -> planner: report/.test(x));
     // The tab switch above mounted the canvas again: select the arrow once more.
-    await page.evaluate("document.querySelector('[data-arrow=\"repo-checks.fail->planner:report\"]').dispatchEvent(new MouseEvent('click', { bubbles: true }))");
+    await selectArrow('[data-arrow="repo-checks.fail->planner:report"]', "fail");
     await page.waitFor("(document.querySelector('#inspectorHost [data-k=\"arrow.port\"]') || {}).value === 'fail'");
     await setPort("pass");
     await page.waitFor("!!document.querySelector('[data-arrow=\"repo-checks.pass->planner:report\"].sel')");
@@ -145,8 +169,9 @@ test("fragment editor: add a slot node, set its checks, connect pass and plain e
     await page.waitFor("!!document.querySelector('[data-arrow=\"repo-checks.fail->planner:report\"]')");
     if (process.env.FRAGMENT_SCREENSHOT) {
       // Move the node down with the keyboard (10 px a key) so that its arrows are clear of the planner.
-      await page.evaluate("document.querySelector('.cvNode[data-node=repo-checks]').dispatchEvent(new MouseEvent('click', { bubbles: true }))");
-      await page.evaluate("document.querySelector('.cvNode[data-node=repo-checks]').focus()");
+      // One step: click and focus the node inside the same evaluate call.
+      await page.waitFor(`(() => { const n = document.querySelector('.cvNode[data-node=repo-checks]');
+        if (!n) return false; n.dispatchEvent(new MouseEvent('click', { bubbles: true })); n.focus(); return true; })()`);
       for (let i = 0; i < 12; i++) await page.press("ArrowDown");
       await settle();
       await page.screenshot(process.env.FRAGMENT_SCREENSHOT);
