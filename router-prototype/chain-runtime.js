@@ -8,6 +8,7 @@ const { outcomeOf, renderReports } = require("./report-interaction");
 const { routeCompletion, stageOf, resolveStage, combinedReworkText, combinedReportText,
   reworkLimitText, maxRoundsOf } = require("./choreography");
 const { chainFieldNames } = require("./call-fields");
+const { inheritFragmentFields } = require("./starter-routing");
 
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -61,7 +62,12 @@ function renderKind(line, worker, head, kind, timedOut) {
 function createChainRuntime(deps) {
   const { saveLine, slog, runningCount, workerCap, afterGate, createSourceChecker, sourceIdentity,
     reportForValidation, deliverToInstance, enqueueRequest, interactionReportRequest, wait, broadcast } = deps;
-  const tell = (line, text) => enqueueRequest(line, interactionReportRequest(text));
+  // Sends a message about `worker` to its starter. Without the dependency (or without a worker) the
+  // line planner gets it. `meta` is { outcome, final }.
+  const tell = (line, text, worker, meta = {}) => {
+    if (deps.tellStarter && worker) return deps.tellStarter(line, worker, text, meta);
+    return enqueueRequest(line, interactionReportRequest(text));
+  };
   const isHeadNode = (graph, node) => graph.types[graph.nodes[node].type].workspace === "own-worktree";
   const headOf = (line, worker) => (isHeadNode(line.graph, worker.node) ? worker : line.workers.get(worker.validates) || null);
 
@@ -79,7 +85,7 @@ function createChainRuntime(deps) {
     announce(line, head);
     const fallback = renderKind(line, head, null, "report", false);
     tell(line, [`HANDOFF FAILED - ${toNode} could not start for '${head.name}': ${error}`, fallback]
-      .filter(Boolean).join("\n\n"));
+      .filter(Boolean).join("\n\n"), head, { final: true });
   }
 
   // Starts one checker of a stage. A full worker cap queues the handoff in line.pendingHandoffs.
@@ -103,6 +109,10 @@ function createChainRuntime(deps) {
       out = { ok: false, code: "START_ERROR", error: error.message };
     }
     if (out.ok) {
+      if (head.startedBy) {
+        inheritFragmentFields(head, out.worker);
+        saveLine(line);
+      }
       // The run may have ended already: keep a "done" member as it is.
       if (member && member.status === "queued") member.status = "running";
       if (member) member.checkerId = out.worker.id;
@@ -183,7 +193,7 @@ function createChainRuntime(deps) {
     if (wait.arrive(line, head, node, checker)) return;
     head.pendingArrival = { node, runGeneration: head.runGeneration, checkerId: checker.id };
     saveLine(line);
-    tell(line, fallbackText);
+    tell(line, fallbackText, head, { outcome: "pass", final: true });
   }
 
   function decideStage(line, head, stage) {
@@ -201,7 +211,7 @@ function createChainRuntime(deps) {
         : combinedReworkText({ total: nodes.length, bodies, passing: decision.passing });
       const sent = deliverToInstance(line, head, text);
       if (!sent.ok) {
-        tell(line, `REWORK BLOCKED - ${sent.error}\n\n${reportText(line, head, stage, nodes)}`);
+        tell(line, `REWORK BLOCKED - ${sent.error}\n\n${reportText(line, head, stage, nodes)}`, head, { final: true });
       }
     } else if (decision.kind === "handoff") {
       startStage(line, head, nodes[0]);
@@ -210,8 +220,10 @@ function createChainRuntime(deps) {
       if (decision.kind === "arrive") {
         arrive(line, head, decision.to, line.workers.get(stage.members[nodes[0]].checkerId), text);
       } else {
+        const failing = nodes.map((node) => stage.members[node].outcome).find((o) => o !== "pass" && o !== "done");
         tell(line, decision.exhausted
-          ? `${reworkLimitText({ sender: stage.sender, headName: head.name, rounds })}\n\n${text}` : text);
+          ? `${reworkLimitText({ sender: stage.sender, headName: head.name, rounds })}\n\n${text}` : text,
+        head, { outcome: failing || "pass", final: true });
       }
     }
     saveLine(line);
@@ -249,8 +261,11 @@ function createChainRuntime(deps) {
     const text = renderKind(line, worker, head, "report", timedOut);
     const arrival = actions.find((a) => a.kind === "arrive");
     if (arrival && head) return arrive(line, head, arrival.to, worker, text);
-    // A rework action of a run outside a stage has no runtime: the planner gets the report.
-    if (text && actions.length > 0) tell(line, text);
+    // A rework action of a run outside a stage has no runtime: the starter gets the report.
+    // A fragment entry checker has a starter of its own (the run worker): its head is the source of the
+    // run, which the planner started. The report goes to the starter of the entry.
+    const reporter = worker.startedBy ? worker : head || worker;
+    if (text && actions.length > 0) tell(line, text, reporter, { outcome, final: true });
   }
 
   // The feedback of the planner starts the chain again from the head: the stage clears.

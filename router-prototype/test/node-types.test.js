@@ -289,3 +289,40 @@ test("workspace none is allowed only for runner wait", () => {
   const type = load("/t/reviewer", GOOD.replace("workspace: source", "workspace: none"));
   assert.throws(() => resolveTypes({ reviewer: type }), /workspace: none needs runner: wait/);
 });
+
+// ---- runner fragment ----
+
+const FRAGMENT_TYPE = `---
+name: repo-fragment
+runner: fragment
+session: fresh
+workspace: source
+outcome: verdict
+coordinator: false
+---
+This node runs the repository pipeline fragments. No agent runs.
+`;
+
+test("runner fragment loads and resolves", () => {
+  const out = resolveTypes({ "repo-fragment": load("/t/repo-fragment", FRAGMENT_TYPE) });
+  assert.equal(out["repo-fragment"].runner, "fragment");
+});
+
+test("the built-in repo-fragment type loads", () => {
+  const dir = require("node:path").join(__dirname, "..", "node-types", "repo-fragment");
+  const type = loadNodeType(dir, (p) => require("node:fs").readFileSync(p, "utf8"));
+  assert.equal(resolveTypes({ "repo-fragment": type })["repo-fragment"].runner, "fragment");
+});
+
+for (const [wrong, replacement, message] of [
+  ["session: fresh", "session: resume", /session: fresh/],
+  ["workspace: source", "workspace: own-worktree", /workspace: source/],
+  ["outcome: verdict", "outcome: none", /outcome: verdict/],
+  ["coordinator: false", "coordinator: true", /coordinator: false/],
+]) {
+  test(`runner fragment with ${replacement} is refused`, () => {
+    const type = load("/t/repo-fragment", FRAGMENT_TYPE.replace(wrong, replacement));
+    assert.throws(() => resolveTypes({ "repo-fragment": type }),
+      (e) => /runner: fragment needs/.test(e.message) && message.test(e.message));
+  });
+}

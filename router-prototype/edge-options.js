@@ -46,13 +46,14 @@ function contextReason(copy, types, interactions, interaction, from, to) {
   return null;
 }
 
-function edgeOptions({ pipeline, types, interactions, from, to }) {
+// port: "pass" or "fail" for a port edge of a fragment node; without it the edge is a plain edge.
+function edgeOptions({ pipeline, types, interactions, from, to, port }) {
   const nodes = (pipeline && pipeline.nodes) || {};
   if (typeof from !== "string" || !has(nodes, from)) return { error: `'${from}' is not a node of the pipeline` };
   if (typeof to !== "string" || !has(nodes, to)) return { error: `'${to}' is not a node of the pipeline` };
   if (from === to) return { error: "an edge needs two different nodes" };
 
-  const samePair = (e) => e.from === from && e.to === to;
+  const samePair = (e) => e.from === from && e.to === to && e.port === port;
   const current = [];
   for (const edge of pipeline.edges || []) {
     if (samePair(edge)) for (const name of edge.interactions || []) if (!current.includes(name)) current.push(name);
@@ -67,7 +68,7 @@ function edgeOptions({ pipeline, types, interactions, from, to }) {
     const edges = (copy.edges || []).filter((e) => !samePair(e));
     // One edge for the pair, at the place of the first old one.
     const index = (copy.edges || []).findIndex(samePair);
-    const edge = { from, to, interactions: [...current, name] };
+    const edge = { from, ...(port === undefined ? {} : { port }), to, interactions: [...current, name] };
     if (index < 0) edges.push(edge);
     else edges.splice(index, 0, edge);
     copy.edges = edges;

@@ -137,3 +137,52 @@ test("the timeout wake names the feedback interaction with the instructions fiel
   assert.ok(!timeout.includes('"prompt"'), "the example uses instructions, not prompt");
   assert.match(timeout, /interactions\/feedback/);
 });
+
+test("a worker with startedBy sends its CHANGESET BLOCKED wake to the fragment delivery, not the planner", () => {
+  const item = line(null);
+  const wt = worktree("starter-blocked", 10);
+  fs.writeFileSync(path.join(wt.wt, "notes.txt"), "work in progress\n");
+  const run = { id: "run-1", runner: "fragment", name: "run", status: "running" };
+  item.workers.set(run.id, run);
+  const worker = implementor(item, wt, "unknown-node");
+  worker.startedBy = run.id;
+  const delivered = [];
+  server.setFragmentDelivery((l, r, msg) => delivered.push({ line: l, run: r, ...msg }));
+  try {
+    const texts = runWorker(item, worker, 0);
+    assert.equal(texts.length, 0, "the planner queue gets nothing");
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0].run, run);
+    assert.equal(delivered[0].from, worker);
+    assert.match(delivered[0].text, /^CHANGESET BLOCKED/);
+  } finally {
+    server.setFragmentDelivery(null);
+  }
+});
+
+test("a worker with startedBy and no fragment delivery sends the wake to the planner", () => {
+  const item = line(null);
+  const wt = worktree("starter-fallback", 10);
+  fs.writeFileSync(path.join(wt.wt, "notes.txt"), "work in progress\n");
+  item.workers.set("run-2", { id: "run-2", runner: "fragment", name: "run", status: "running" });
+  const worker = implementor(item, wt, "unknown-node");
+  worker.startedBy = "run-2";
+  const texts = runWorker(item, worker, 0);
+  assert.ok(texts.some((t) => t.startsWith("CHANGESET BLOCKED")));
+});
+
+test("a fragment delivery that refuses the message sends the wake to the planner", () => {
+  const item = line(null);
+  const wt = worktree("starter-refused", 10);
+  fs.writeFileSync(path.join(wt.wt, "notes.txt"), "work in progress\n");
+  item.workers.set("run-3", { id: "run-3", runner: "fragment", name: "run", status: "running" });
+  const worker = implementor(item, wt, "unknown-node");
+  worker.startedBy = "run-3";
+  server.setFragmentDelivery(() => false);
+  try {
+    const texts = runWorker(item, worker, 0);
+    assert.ok(texts.some((t) => t.startsWith("CHANGESET BLOCKED")), "the line planner gets the wake");
+  } finally {
+    server.setFragmentDelivery(null);
+  }
+});

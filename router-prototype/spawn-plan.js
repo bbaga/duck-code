@@ -14,6 +14,8 @@ function phaseForWorker(role, kind) {
   if (role === "validator") {
     return kind === "integration" ? "integration" : "validator";
   }
+  // A fragment planner coordinates: it runs with the settings phase of the planner.
+  if (role === "coordinator") return "planner";
   return "implementor";
 }
 

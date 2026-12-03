@@ -37,7 +37,7 @@ function routeCompletion({ graph, worker, outcome, reworkRounds = 0 }) {
   if (!OUTCOMES.includes(outcome)) throw new Error(`unknown outcome '${outcome}'`);
   let exhausted = false;
   const kept = [];
-  for (const item of completeInteractions(graph, worker.node)) {
+  for (const item of completeInteractions(graph, worker.node, outcome)) {
     const when = Array.isArray(item.interaction.when) ? item.interaction.when : OUTCOMES;
     if (!when.includes(outcome)) continue;
     if (isRework(item.interaction) && reworkRounds >= maxRoundsOf(graph, worker.node)) {

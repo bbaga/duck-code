@@ -171,3 +171,147 @@ test("a caller value that is not a declared field is rejected", () => {
 test("unknown node throws", () => {
   assert.throws(() => buildPrompt(tiny(), "zz", {}, {}), /unknown node/);
 });
+
+const { repoFragmentsSection } = require("../prompt-builder");
+
+test("repoFragmentsSection: text with a slot node, a problem line and a short commit", () => {
+  const graph = { nodes: { slot: { type: "repo-fragment" }, lead: { type: "planner" } },
+    types: { "repo-fragment": { runner: "fragment" }, planner: {} } };
+  const repoFragments = { app: { commit: "0123456789abcdef", detectedAt: "now", problems: [
+    { rule: "F1", file: "tools/.duck/pipeline.yaml", message: "bad" }],
+  fragments: [{ name: "web", file: ".duck/pipeline.yaml", scope: "", entry: ["a"], nodes: { a: { type: "backend-implementor" } } }] } };
+  const text = repoFragmentsSection(graph, repoFragments);
+  assert.equal(text, [
+    "## Repository fragments",
+    "Node 'slot' runs these fragments on each change set that touches their scope:",
+    "Repository 'app' at commit 0123456789ab:",
+    "- web (.duck/pipeline.yaml, scope 'whole repo'): entry a; nodes a:backend-implementor",
+    "Ignored (invalid): tools/.duck/pipeline.yaml: F1 bad"].join("\n"));
+});
+
+test("repoFragmentsSection: text without a slot node, and one line for each slot", () => {
+  const snap = { commit: "abc", detectedAt: "now", fragments: [], problems: [{ rule: "F1", file: "x", message: "m" }] };
+  const none = repoFragmentsSection({ nodes: { lead: { type: "planner" } }, types: { planner: {} } }, { app: snap });
+  assert.match(none, /^## Repository fragments\nDetected, not used \(the pipeline has no repo-fragment node\):\nRepository 'app' at commit abc:\n/);
+  const two = repoFragmentsSection({ nodes: { s1: { type: "slot" }, s2: { type: "slot" } },
+    types: { slot: { runner: "fragment" } } }, { app: snap });
+  assert.equal(two.split("\n").filter((l) => l.startsWith("Node '")).length, 2);
+});
+
+test("repoFragmentsSection: empty text when nothing is detected", () => {
+  const graph = { nodes: {}, types: {} };
+  assert.equal(repoFragmentsSection(graph, {}), "");
+  assert.equal(repoFragmentsSection(graph, undefined), "");
+  assert.equal(repoFragmentsSection(graph, { app: { commit: "abc", detectedAt: "now", fragments: [], problems: [] } }), "");
+});
+
+test("the planner prompt of a line without fragments does not change", () => {
+  const graph = loadBuiltinPipeline("default", fs, root);
+  const build = (line) => buildPrompt(graph, graph.start,
+    plannerRouterValues({ line, nodeId: graph.start, port: PORT, workerCap: WORKER_CAP, graph }), { task: "Build it." });
+  const line = { id: "l1", name: "Line", workdir: "/tmp/l1", repos: new Map() };
+  const base = build(line);
+  assert.equal(build({ ...line, repoFragments: {} }), base);
+  const snap = { commit: "abc", detectedAt: "now", fragments: [], problems: [{ rule: "F1", file: "x", message: "m" }] };
+  assert.ok(build({ ...line, repoFragments: { app: snap } }).includes("## Repository fragments"));
+});
+
+// The protocol section of a fragment planner (instance path, scope of the caller).
+const { protocolSection, fragmentPlannerRouterValues } = require("../prompt-builder");
+const fragmentGraph = () => {
+  const cat = loadBuiltinPipeline("default", fs, root);
+  const types = cat.types;
+  const edge = (from, to, interactions, fragmentScope) => ({ from, to, interactions,
+    ...(fragmentScope ? { fragmentScope } : {}) });
+  const { loadInteraction } = require("../interactions");
+  const conclude = loadInteraction(path.join(root, "interactions", "conclude"), (f) => fs.readFileSync(f, "utf8"),
+    { builtIn: true });
+  return { ...cat, interactions: { ...cat.interactions, conclude },
+    nodes: { ...cat.nodes,
+      "f--lead": { type: "planner", fragment: { scope: "f", slot: "slot", node: "lead" } },
+      "f--impl": { type: "backend-implementor", fragment: { scope: "f", slot: "slot", node: "impl" } } },
+    types,
+    edges: [...cat.edges,
+      edge("f--lead", "f--impl", ["start", "feedback"], "f"),
+      edge("f--lead", "slot", ["conclude"], "f")] };
+};
+
+test("protocolSection without instanceId keeps the line text for the planner", () => {
+  const text = protocolSection(graph, graph.start, "http://localhost:7788", "line-9");
+  assert.ok(text.includes("If the router answers 409 \"plan not approved\", stop and wait for PLAN APPROVED."));
+  assert.ok(text.includes("curl -s -X POST http://localhost:7788/api/protocol/lines/line-9/interactions/start \\"));
+  assert.ok(!text.includes("/instances/"));
+  assert.equal(text, protocolSection(graph, graph.start, "http://localhost:7788", "line-9", {}));
+});
+
+test("protocolSection with instanceId: instance path, no plan approval, conclude without 'to', own scope only", () => {
+  const g = fragmentGraph();
+  g.nodes.slot = { type: "backend-implementor" };
+  const text = protocolSection(g, "f--lead", "http://localhost:7788", "line-9", { instanceId: "inst-1" });
+  const base = "http://localhost:7788/api/protocol/lines/line-9/instances/inst-1/interactions";
+  assert.ok(text.includes(`curl -s -X POST ${base}/conclude \\`));
+  assert.ok(text.includes(`${base}/start`));
+  assert.ok(!text.includes("plan not approved"));
+  const conclude = text.split("\n\n").find((part) => part.startsWith("### conclude"));
+  assert.ok(conclude, "conclude has the heading without a node");
+  assert.ok(!conclude.includes('"to"'));
+  assert.ok(conclude.includes('"verdict":"<verdict>"'));
+  assert.ok(!text.includes("node 'backend-impl'"), "no node of the line");
+  assert.ok(text.includes("node 'f--impl'"));
+});
+
+test("fragmentPlannerRouterValues gives the protocol of the instance and no fragment list", () => {
+  const g = fragmentGraph();
+  g.nodes.slot = { type: "backend-implementor" };
+  const rv = fragmentPlannerRouterValues({ line, nodeId: "f--lead", port: PORT, workerCap: WORKER_CAP, graph: g,
+    instanceId: "inst-1" });
+  assert.deepEqual(Object.keys(rv).sort(), ["line", "node", "pipeline", "protocol", "router"]);
+  assert.ok(rv.protocol.includes("/instances/inst-1/interactions/"));
+  assert.ok(!rv.protocol.includes("## Repository fragments"));
+  assert.throws(() => fragmentPlannerRouterValues({ line, nodeId: "f--lead", port: PORT, workerCap: 1, graph: g }), /instance id/);
+});
+
+test("gateLines names the fragment slot and keeps the output of a graph without a slot", () => {
+  const { gateLines } = require("../prompt-builder");
+  const base = { types: { impl: {}, slot: { runner: "fragment" } }, nodes: { api: { type: "impl" } } };
+  const before = gateLines(base, null);
+  const withSlot = { ...base, nodes: { ...base.nodes, a: { type: "impl" }, checks: { type: "slot", checks: ["api", "a"] } } };
+  assert.deepEqual(gateLines(withSlot, null), [
+    "Before integration, node 'checks' must PASS on the latest run of every instance of api, a whose change set touches a detected fragment.",
+  ]);
+  assert.deepEqual(before, []);
+  assert.deepEqual(gateLines(graph, null), gateLines(JSON.parse(JSON.stringify(graph)), null));
+});
+
+// A line graph with a fragment node. The line defaults prompt differs from the fragment one.
+function withFragments(groups) {
+  const r = tiny();
+  r.nodes.f = { type: "t", prompt: "Node rule.", fragment: { scope: "s1", slot: "slot", repo: "app", name: "web", node: "f", depth: 1, entry: true } };
+  r.fragmentGroups = groups;
+  return r;
+}
+
+test("a node of a fragment uses the defaults prompt of its fragment, not the line one", () => {
+  const r = withFragments([{ scope: "s1", defaultsPrompt: "Fragment rule for {{line.name}}." }]);
+  assert.equal(buildPrompt(r, "f", { line: { name: "L" } }, { task: "T" }),
+    "Hello T on L.\n\nFragment rule for L.\n\nNode rule.");
+});
+
+test("a node of a fragment without defaults gets no defaults prompt, not the line one", () => {
+  const r = withFragments([{ scope: "s1" }]);
+  assert.equal(buildPrompt(r, "f", { line: { name: "L" } }, { task: "T" }), "Hello T on L.\n\nNode rule.");
+  r.fragmentGroups = [];
+  assert.equal(buildPrompt(r, "f", { line: { name: "L" } }, { task: "T" }), "Hello T on L.\n\nNode rule.");
+});
+
+test("a node of a nested fragment uses the defaults of its own fragment", () => {
+  const r = withFragments([{ scope: "s0", defaultsPrompt: "Outer." }, { scope: "s1", defaultsPrompt: "Inner." }]);
+  assert.equal(buildPrompt(r, "f", { line: { name: "L" } }, { task: "T" }), "Hello T on L.\n\nInner.\n\nNode rule.");
+});
+
+test("a line node keeps the line defaults prompt when the graph has fragments", () => {
+  const r = withFragments([{ scope: "s1", defaultsPrompt: "Fragment rule." }]);
+  r.nodes.a.prompt = "Node rule.";
+  assert.equal(buildPrompt(r, "a", { line: { name: "L" } }, { task: "T" }),
+    "Hello T on L.\n\nDefault rule for L.\n\nNode rule.");
+});

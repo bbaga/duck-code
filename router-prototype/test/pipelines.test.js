@@ -289,3 +289,35 @@ test("maxRounds is stored on the node, and no default is written", () => {
 test("maxRounds must be an integer from 1 to 20", () => {
   for (const bad of [0, 21, 1.5, '"3"', "true"]) throwsFile(WITH_ROUNDS(bad), /maxRounds must be an integer from 1 to 20/);
 });
+
+// ---- port edges ----
+
+const WITH_EDGES = (...edges) => `${BASE}  F: { type: implementor }\nedges:\n${edges.map((e) => `  - ${e}`).join("\n")}\n`;
+
+test("a port edge keeps its port; an edge without a port has no port key", () => {
+  const p = parse(WITH_EDGES("F.pass -> planner: report", "F.fail -> planner: report", "A -> planner: report"));
+  assert.deepEqual(p.edges, [
+    { from: "F", port: "pass", to: "planner", interactions: ["report"] },
+    { from: "F", port: "fail", to: "planner", interactions: ["report"] },
+    { from: "A", to: "planner", interactions: ["report"] },
+  ]);
+  assert.equal("port" in p.edges[2], false);
+});
+
+test("a port works inside a list on the source side", () => {
+  const p = parse(WITH_EDGES('"[F.pass, A] -> planner: report"'));
+  assert.deepEqual(p.edges.map((e) => [e.from, e.port]), [["F", "pass"], ["A", undefined]]);
+});
+
+test("a port on the target side is an error", () => {
+  throwsFile(WITH_EDGES("planner -> F.pass: start"), /'F\.pass': a port \('\.'\) is allowed only on the source side/);
+});
+
+test("an unknown port is an error", () => {
+  throwsFile(WITH_EDGES("F.maybe -> planner: report"), /the port must be one of: pass, fail/);
+});
+
+test("a second edge with the same port is a duplicate; other ports are not", () => {
+  throwsFile(WITH_EDGES("F.pass -> planner: report", "F.pass -> planner: report"), /a second edge for F\.pass -> planner/);
+  assert.equal(parse(WITH_EDGES("F.pass -> planner: report", "F.fail -> planner: report")).edges.length, 2);
+});

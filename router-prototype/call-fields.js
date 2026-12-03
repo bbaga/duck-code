@@ -5,6 +5,7 @@
 
 const { isDeepStrictEqual } = require("node:util");
 const { placeholders } = require("./template");
+const { scopedGraph, defaultsPromptOf } = require("./graph-scope");
 const { checkValues, isRouterVariable, splitInstances, MAX_INSTANCES } = require("./fields");
 
 function has(obj, key) {
@@ -42,13 +43,14 @@ function promptFields(resolved, nodeId) {
     if (inType) return typeFields[v];
     throw new Error(`${where}: caller field '${v}' is not declared`);
   };
-  const defaults = resolved.defaults && resolved.defaults.prompt;
+  const defaults = defaultsPromptOf(resolved, node);
+  const defaultsBy = node.fragment ? "fragment defaults" : "pipeline defaults";
   const out = [];
   for (const v of callerVars(type.body)) {
     out.push({ name: v, decl: declOf(v, `node type '${type.name}'`), requiredBy: `node type ${node.type}` });
   }
   for (const v of callerVars(defaults)) {
-    out.push({ name: v, decl: declOf(v, "defaults prompt"), requiredBy: "pipeline defaults" });
+    out.push({ name: v, decl: declOf(v, "defaults prompt"), requiredBy: defaultsBy });
   }
   for (const v of callerVars(node.prompt)) {
     out.push({ name: v, decl: declOf(v, `prompt of node '${nodeId}'`), requiredBy: `pipeline node ${nodeId}` });
@@ -251,7 +253,8 @@ function checkLineValues(line, required, body) {
 // to: [{ node, fields: { field: { description, expected } } }] }] }. Only request-triggered
 // interactions with an edge from the start node count. The order follows the edges.
 // `fields` comes from requiredFields, the function the router enforces.
-function introspect(resolved, caller = resolved.start) {
+function introspect(graph, caller = graph.start, scope = null) {
+  const resolved = scopedGraph(graph, scope);
   const byName = new Map();
   for (const edge of resolved.edges || []) {
     if (edge.from !== caller) continue;
@@ -264,7 +267,7 @@ function introspect(resolved, caller = resolved.start) {
       const entry = byName.get(name);
       if (entry.to.some((t) => t.node === edge.to)) continue;
       const fields = {};
-      for (const [field, { decl }] of Object.entries(requiredFields(resolved, name, edge.to))) {
+      for (const [field, { decl }] of Object.entries(requiredFields(graph, name, edge.to))) {
         fields[field] = { description: decl.description, expected: describe(decl) };
       }
       entry.to.push({ node: edge.to, fields });

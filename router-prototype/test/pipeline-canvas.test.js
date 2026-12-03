@@ -213,3 +213,58 @@ test("labelPosition: the label stays inside the right and bottom edges", () => {
   const spot = c.labelPosition({ x: 0, y: 50 }, "right", { x: 400, y: 120 }, "left", 0, 0.9, [], 52, [], area);
   assert.ok(spot.x + 26 <= 300 && spot.y + 8 <= 100, JSON.stringify(spot));
 });
+
+const slotModel = () => ({
+  name: "p", start: "planner",
+  nodes: [{ id: "planner", type: "planner" }, { id: "repo-checks", type: "repo-fragment", checks: ["impl"] }, { id: "impl", type: "implementor" }],
+  edges: [{ from: "planner", to: "impl", interactions: ["start"] }],
+});
+
+test("addInteractions with a port makes a port edge; a plain edge to the same node stays apart", () => {
+  const next = c.addInteractions(slotModel(), "repo-checks", "planner", ["report"], "pass");
+  assert.deepEqual(next.edges[1], { from: "repo-checks", port: "pass", to: "planner", interactions: ["report"] });
+  const both = c.addInteractions(next, "repo-checks", "planner", ["report"]);
+  assert.equal(both.edges.length, 3, "the plain edge is a second edge");
+  assert.equal("port" in both.edges[2], false, "a plain edge has no port key");
+  assert.deepEqual(c.arrowsOf(next).map((a) => a.key), ["planner->impl:start", "repo-checks.pass->planner:report"]);
+});
+
+test("setArrowPort moves one interaction to another port, or to none", () => {
+  const withPort = c.addInteractions(slotModel(), "repo-checks", "planner", ["report", "accept"], "pass");
+  const fail = c.setArrowPort(withPort, "repo-checks", "planner", "report", "pass", "fail");
+  assert.deepEqual(fail.edges.slice(1), [{ from: "repo-checks", port: "pass", to: "planner", interactions: ["accept"] },
+    { from: "repo-checks", port: "fail", to: "planner", interactions: ["report"] }]);
+  assert.equal(c.setArrowPort(withPort, "repo-checks", "planner", "report", "pass", "pass"), withPort);
+});
+
+test("setArrowPort to none removes the port key; the last interaction removes the old edge", () => {
+  const withPort = c.addInteractions(slotModel(), "repo-checks", "planner", ["report"], "fail");
+  const plain = c.setArrowPort(withPort, "repo-checks", "planner", "report", "fail", undefined);
+  assert.deepEqual(plain.edges[1], { from: "repo-checks", to: "planner", interactions: ["report"] });
+  assert.equal(plain.edges.length, 2);
+  assert.equal(withPort.edges[1].port, "fail", "the input stays");
+});
+
+test("removeArrow and setInteractions only touch the edge with the same port", () => {
+  let model = c.addInteractions(slotModel(), "repo-checks", "planner", ["report"], "pass");
+  model = c.addInteractions(model, "repo-checks", "planner", ["report"], "fail");
+  assert.deepEqual(c.removeArrow(model, "repo-checks", "planner", "report", "pass").edges.map((e) => e.port), [undefined, "fail"]);
+  assert.deepEqual(c.setInteractions(model, "repo-checks", "planner", [], "fail").edges.map((e) => e.port), [undefined, "pass"]);
+});
+
+test("isSlot: a node whose type has runner fragment", () => {
+  const palette = { nodeTypes: [{ name: "repo-fragment", runner: "fragment" }, { name: "planner", runner: "agent" }] };
+  assert.equal(c.isSlot(palette, { id: "x", type: "repo-fragment" }), true);
+  assert.equal(c.isSlot(palette, { id: "x", type: "planner" }), false);
+  assert.equal(c.isSlot(null, { id: "x", type: "repo-fragment" }), false);
+});
+
+test("anchorOffsets: a port arrow leaves the right side at its handle; pass is above fail", () => {
+  const boxes = { a: { x: 0, y: 0, width: 190, height: 68 }, b: { x: 400, y: 0, width: 190, height: 68 } };
+  const arrows = [{ key: "a.pass->b:report", from: "a", port: "pass", to: "b", interaction: "report" },
+    { key: "a.fail->b:report", from: "a", port: "fail", to: "b", interaction: "report" }];
+  const routes = c.anchorOffsets(arrows, { nodes: boxes, arrows: {} });
+  assert.equal(routes["a.pass->b:report"].fromAnchor, "right");
+  assert.ok(routes["a.pass->b:report"].fromOffset < 0 && routes["a.fail->b:report"].fromOffset > 0);
+  assert.equal(routes["a.pass->b:report"].toAnchor, "left");
+});

@@ -199,19 +199,33 @@ function parseScriptSettings(fileName, where, raw, node) {
   node.scripts = raw.scripts.map((s, i) => parseScript(fileName, `${where}: scripts[${i}]`, s, names));
 }
 
-// "a" or "[a, b]" -> { ids } or { error }.
-function parseSide(text) {
+// Ports of a node of a type with runner: fragment.
+const PORTS = ["pass", "fail"];
+
+// "a" or "[a, b]" -> { ids, ports } or { error }. With allowPort, an entry may be
+// "<id>.<port>"; ports[i] is undefined for an entry without a port.
+function parseSide(text, allowPort = false) {
   const t = text.trim();
   const isList = t.startsWith("[") && t.endsWith("]");
   const parts = isList ? t.slice(1, -1).split(",") : [t];
   const ids = [];
+  const ports = [];
   for (const part of parts) {
-    const id = part.trim();
+    let id = part.trim();
+    let port;
     if (id === "") return { error: isList ? "empty entry in a list of nodes" : "missing node id" };
+    const dot = id.indexOf(".");
+    if (dot >= 0) {
+      if (!allowPort) return { error: `'${id}': a port ('.') is allowed only on the source side` };
+      port = id.slice(dot + 1);
+      id = id.slice(0, dot);
+      if (!PORTS.includes(port)) return { error: `'${id}.${port}': the port must be one of: ${PORTS.join(", ")}` };
+    }
     if (!ID_RE.test(id)) return { error: `'${id}' is not a node id` };
     ids.push(id);
+    ports.push(port);
   }
-  return { ids };
+  return { ids, ports };
 }
 
 // In YAML, an unquoted item "- a -> b: x, y" is read as a one-key mapping
@@ -232,7 +246,7 @@ function parseEdge(fileName, index, text) {
   if (arrow < 0) bad("missing '->'");
   const colon = text.indexOf(":", arrow + 2);
   if (colon < 0) bad("missing ':' and the interaction names");
-  const from = parseSide(text.slice(0, arrow));
+  const from = parseSide(text.slice(0, arrow), true);
   if (from.error) bad(`bad source: ${from.error}`);
   const to = parseSide(text.slice(arrow + 2, colon));
   if (to.error) bad(`bad target: ${to.error}`);
@@ -241,7 +255,7 @@ function parseEdge(fileName, index, text) {
   const badName = names.find((n) => !ID_RE.test(n));
   if (badName !== undefined) bad(`'${badName}' is not an interaction name`);
   if (new Set(names).size !== names.length) bad("an interaction name is listed twice");
-  return { from: from.ids, to: to.ids, names };
+  return { from: from.ids, ports: from.ports, to: to.ids, names };
 }
 
 function parsePipeline(text, fileName, readFile) {
@@ -279,20 +293,24 @@ function parsePipeline(text, fileName, readFile) {
   const rawEdges = raw.edges === undefined ? [] : raw.edges;
   if (!Array.isArray(rawEdges)) fail(fileName, "edges must be a list of strings");
   const edges = [];
-  const seen = new Map(); // "from\0to" -> index of the edge that made it
+  const seen = new Map(); // "from\0port\0to" -> index of the edge that made it
   rawEdges.forEach((edgeText, index) => {
     edgeText = edgeToText(edgeText);
-    const { from, to, names } = parseEdge(fileName, index, edgeText);
-    for (const f of from) {
+    const { from, ports, to, names } = parseEdge(fileName, index, edgeText);
+    from.forEach((f, i) => {
+      const port = ports[i];
+      const fromLabel = port === undefined ? f : `${f}.${port}`;
       for (const t of to) {
-        const key = `${f}\0${t}`;
+        const key = `${f}\0${port === undefined ? "" : port}\0${t}`;
         if (seen.has(key)) {
-          fail(fileName, `edge ${index} '${edgeText}': a second edge for ${f} -> ${t} (first in edge ${seen.get(key)}); join them in one edge`);
+          fail(fileName, `edge ${index} '${edgeText}': a second edge for ${fromLabel} -> ${t} (first in edge ${seen.get(key)}); join them in one edge`);
         }
         seen.set(key, index);
-        edges.push({ from: f, to: t, interactions: names.slice() });
+        const edge = { from: f };
+        if (port !== undefined) edge.port = port;
+        edges.push({ ...edge, to: t, interactions: names.slice() });
       }
-    }
+    });
   });
 
   return {
@@ -305,4 +323,4 @@ function parsePipeline(text, fileName, readFile) {
   };
 }
 
-module.exports = { parsePipeline, NODE_KEYS, SETTING_KEYS, ID_RE, CHECKOUTS, MAX_ROUNDS_LIMIT, SCRIPT_KEYS };
+module.exports = { parsePipeline, parseNode, parseEdge, edgeToText, PORTS, NODE_KEYS, SETTING_KEYS, ID_RE, CHECKOUTS, MAX_ROUNDS_LIMIT, SCRIPT_KEYS };
