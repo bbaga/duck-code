@@ -453,7 +453,7 @@ window.addEventListener("DOMContentLoaded", () => {
     clearHarnessState, clearProviderState, shouldHideValidator,
     shouldShowIntegrationValidator, buildGraphLanes, waitCardView, headCardView, scriptSummary,
     selectEvidenceAttempt, clampEvidenceStep, renderEvidenceFromState,
-    evidencePollIsCurrent, promptKeyAction, acceptStateStamp, queueRowLabel, createDraftOwner, clampSize, stepSize, chatMaxHeight, readStoredSize, writeStoredSize,
+    evidencePollIsCurrent, promptKeyAction, acceptStateStamp, queueRowLabel, sendNowRowLabel, createDraftOwner, clampSize, stepSize, chatMaxHeight, readStoredSize, writeStoredSize,
     formatScopePanelData, nodeWidth, columnWidth, NODE_FONT, NODE_CONFIG_FONT, attentionIndicator, markerState, lineMarkerState, attachGraphZoom,
     choreographySourceIds } = window.pipelineUI;
   const cards = new Map();
@@ -1503,7 +1503,7 @@ window.addEventListener("DOMContentLoaded", () => {
     const st = { id: line.id, dot, banner, transcript, transcriptWrap, scrollBottomBtn, input, send,
       ctxMeter, compactBtn, plannerCtx: null, activityEl, plannerActivity: line.activity || null,
       queuePane, composerError,
-      stamp: null, draft: createDraftOwner(), submitting: false, cancelling: new Set(),
+      stamp: null, draft: createDraftOwner(), submitting: false, cancelling: new Set(), sendingNow: new Set(),
       queueErrors: new Map(), queued: [],
       waiting, planBody, planHandle, graph, chainPanel, graphDetails, graphHandle, chatHandle, previewPanel, approveBtn, badge, planDetails, planControls: controls,
       pipePane, tabPipeBtn, pipeForm, pipeGraphBox, pipeEdgesList,
@@ -1579,6 +1579,7 @@ window.addEventListener("DOMContentLoaded", () => {
       }
       renderGraph(st);
       updateListEntry(st);
+      renderQueue(st);
       renderContextControls(st);
     };
     const showError = (message) => {
@@ -1837,6 +1838,7 @@ window.addEventListener("DOMContentLoaded", () => {
     st.queued = list;
     const ids = new Set(list.map((r) => r.id));
     for (const id of [...st.cancelling]) if (!ids.has(id)) st.cancelling.delete(id);
+    for (const id of [...st.sendingNow]) if (!ids.has(id)) st.sendingNow.delete(id);
     for (const id of [...st.queueErrors.keys()]) if (!ids.has(id)) st.queueErrors.delete(id);
     renderQueue(st);
   }
@@ -1861,7 +1863,13 @@ window.addEventListener("DOMContentLoaded", () => {
       btn.setAttribute("aria-label", queueRowLabel(row));
       btn.disabled = st.cancelling.has(row.id);
       btn.addEventListener("click", () => cancelQueued(st, row));
-      li.append(pos, text, btn);
+      const nowBtn = document.createElement("button");
+      nowBtn.type = "button";
+      nowBtn.textContent = "Send now";
+      nowBtn.setAttribute("aria-label", sendNowRowLabel(row));
+      nowBtn.disabled = st.sendingNow.has(row.id) || st.plannerStatus !== "running";
+      nowBtn.addEventListener("click", () => sendQueuedNow(st, row));
+      li.append(pos, text, nowBtn, btn);
       if (st.queueErrors.has(row.id)) {
         const err = document.createElement("div");
         err.className = "qerr";
@@ -1903,6 +1911,39 @@ window.addEventListener("DOMContentLoaded", () => {
       st.queueErrors.set(id, "Could not cancel: the prompt may have started.");
       refreshStream();
     }
+    renderQueue(st);
+  }
+
+  async function sendQueuedNow(st, row) {
+    const id = row.id;
+    if (st.sendingNow.has(id)) return;
+    st.sendingNow.add(id);
+    st.queueErrors.delete(id);
+    renderQueue(st);
+    let message = null;
+    try {
+      const res = await fetch("/api/lines/" + st.id + "/prompts/" + encodeURIComponent(id) + "/send-now",
+        { method: "POST" });
+      if (cards.get(st.id) !== st) return;
+      const body = await res.json().catch(() => null);
+      if (cards.get(st.id) !== st) return;
+      if (res.status === 202) {
+        const stamp = body && { epoch: body.stateEpoch, revision: body.stateRevision };
+        if (stamp && Array.isArray(body.queuedUserPrompts) && acceptStateStamp(st.stamp, stamp)) {
+          st.stamp = stamp;
+          st.sendingNow.delete(id);
+          setQueue(st, body.queuedUserPrompts);
+          return;
+        }
+      } else {
+        message = body && body.error ? String(body.error) : null;
+      }
+    } catch {}
+    if (cards.get(st.id) !== st) return;
+    st.sendingNow.delete(id);
+    if (message === null) message = "Could not send now: the prompt stays queued.";
+    st.queueErrors.set(id, message);
+    refreshStream();
     renderQueue(st);
   }
 
