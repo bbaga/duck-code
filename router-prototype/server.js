@@ -280,7 +280,7 @@ const { wrapPlannerTurn } = require("./planner-turn");
 
 const lines = new Map();
 const { buildPrompt, buildPromptParts, workerRouterValues, validatorRouterValues, integrationRouterValues,
-  plannerRouterValues, protocolSection, repoFragmentsSection } = require("./prompt-builder");
+  plannerRouterValues, fragmentPlannerRouterValues, protocolSection, repoFragmentsSection } = require("./prompt-builder");
 
 // The planner prompt. A line with a graph builds it from the template of the
 // start node (task B4). A line without a graph is an error.
@@ -1016,9 +1016,9 @@ function saveLine(line) {
           id: w.id, name: w.name, sessionId: w.sessionId, branch: w.branch,
           context: w.context || null, handoff: w.handoff || null,
           // The brief is kept so a compacted session can be reseeded with it.
-          prompt: w.role === "implementor" || w.kind === "integration" ? w.prompt || null : null,
-          rolePrompt: w.role === "implementor" || w.kind === "integration" ? w.rolePrompt || null : null,
-          taskPrompt: w.role === "implementor" || w.kind === "integration" ? w.taskPrompt || null : null,
+          prompt: w.role === "implementor" || w.role === "coordinator" || w.kind === "integration" ? w.prompt || null : null,
+          rolePrompt: w.role === "implementor" || w.role === "coordinator" || w.kind === "integration" ? w.rolePrompt || null : null,
+          taskPrompt: w.role === "implementor" || w.role === "coordinator" || w.kind === "integration" ? w.taskPrompt || null : null,
           ...completionFields(w), lastRunText: w.lastRunText || null,
           runGeneration: w.runGeneration || 0,
           activeInvocationId: w.activeInvocationId || null,
@@ -1462,6 +1462,8 @@ try {
         if (worker.sessionId) return;
         worker.sessionId = id;
         worker.handoff = null;
+        // A fragment planner runs for a long time: a restart must find its session to resume it.
+        if (worker.role === "coordinator") saveLine(line);
       },
       onEntry: (entry) => {
         if (typeof entry.at !== "number") entry.at = Date.now();
@@ -1507,6 +1509,8 @@ try {
   };
 }
 
+const isFragmentPlanner = (worker) => worker.role === "coordinator" && !!worker.fragmentRun;
+
 function workerClosed(line, worker, code, signal, workerRunOutput = new InvocationCapture(), invocation = {}) {
   worker.child = null;
   const outcome = invocation.outcome || (code === 0 ? "ok" : "fail");
@@ -1547,6 +1551,14 @@ function workerClosed(line, worker, code, signal, workerRunOutput = new Invocati
     error: worker.lastError ? preview(worker.lastError, 500) : undefined });
   // A member of a fragment that ended without a result fails its fragment.
   if (worker.fragmentRun) fragmentRuntime.memberEnded(line, worker);
+  if (isFragmentPlanner(worker)) {
+    // A fragment planner has no report to route: its failure ended the fragment in memberEnded, and its
+    // verdict comes with the "conclude" call. Nobody else hears about the end of a turn.
+    waitRuntime.checkAll(line);
+    chain.drainPendingHandoffs(line);
+    fragmentRuntime.drainPending(line);
+    return;
+  }
   // The failure detail for the planner wake prompts; empty when the run
   // left none (completed or stopped runs).
   // Planner wakes about this worker go to its starter: a fragment run or instance, else the line planner.
@@ -1704,16 +1716,106 @@ function createFragmentMember(line, nodeId, fields) {
     chainFields: pickChainFields(line.graph, nodeId, { criteria: task, ...others }) });
 }
 
-// The runtime of the repository fragment slot (fragment-runtime.js). T6 adds the fragment planner.
+const SOURCE_REPORT_TAIL = 4000;
+
+// The first part of the prompt of a fragment planner: where the change set comes from.
+function fragmentSourceContext(run, fragment, source) {
+  const files = source.changeset && Array.isArray(source.changeset.files) ? source.changeset.files : [];
+  const out = [`FRAGMENT: '${fragment.name}' in ${fragment.file}, scope ${fragment.scopePath || "whole repo"}.`,
+    `SOURCE: '${source.name}' (instance ${source.id}), repository ${source.repo}, branch ${source.branch}, `
+      + `head ${run.sourceHead}.`,
+    "CHANGED FILES:", ...(files.length ? files.map((f) => (typeof f === "string" ? f : f.path)) : ["(none)"])];
+  const report = String(source.lastRunText || "").slice(-SOURCE_REPORT_TAIL);
+  if (report) out.push("", "SOURCE REPORT:", report);
+  return out.join("\n");
+}
+
+// Starts the planner of a fragment in its own folder. The folder is a new git repository: the planner
+// coordinates and does not change the code of the repository. Returns { ok, worker } or { ok: false, error }.
+function startFragmentPlanner(line, run, fragment, nodeId) {
+  const source = line.workers.get(run.validates);
+  if (!source) return { ok: false, error: "the source of the fragment run does not exist" };
+  const fragmentNode = line.graph.nodes[nodeId].fragment.node;
+  const folder = path.join(line.workdir, "fragments", run.id, sanitizeName(fragmentNode));
+  try {
+    fs.mkdirSync(folder, { recursive: true });
+  } catch (error) {
+    return { ok: false, error: `the folder of the fragment planner cannot be made: ${error.message}` };
+  }
+  const init = spawnSync("git", ["init", "-q", folder], { encoding: "utf8", timeout: 10000 });
+  if (init.error || init.status !== 0) {
+    return { ok: false, error: `git init failed in the folder of the fragment planner: `
+      + `${init.error ? init.error.message : preview(String(init.stderr || ""), 200)}` };
+  }
+  const base = sanitizeName(`${run.validationSource.name}-${fragment.name}-${fragmentNode}`);
+  let name = base;
+  for (let n = 2; [...line.workers.values()].some((w) => w.name === name); n++) name = `${base}-${n}`;
+  const id = crypto.randomUUID();
+  let prompt;
+  let split;
+  try {
+    const task = [fragmentSourceContext(run, fragment, source), (line.graph.nodes[nodeId].inputs || {}).task]
+      .filter(Boolean).join("\n\n");
+    const routerValues = fragmentPlannerRouterValues({ line, nodeId, port: PORT, workerCap: WORKER_CAP,
+      graph: line.graph, instanceId: id });
+    prompt = buildPrompt(line.graph, nodeId, routerValues, { task });
+    split = buildPromptParts(line.graph, nodeId, routerValues, { task });
+  } catch (error) {
+    return { ok: false, error: `the prompt of the fragment planner failed: ${error.message}` };
+  }
+  const worker = { id, lineId: line.id, name, node: nodeId, role: "coordinator", kind: "standard",
+    persona: source.persona || "backend", repo: source.repo, prompt, ...splitFields(split), sessionId: null,
+    worktreePath: folder, branch: null, status: "running", stopRequested: false, runGeneration: 1,
+    child: null, transcript: [],
+    // The member fields are set here too: a failure while the planner starts must still find them.
+    fragmentRun: run.id, fragmentScope: fragment.scope, fragmentEntry: nodeId, fragmentNode, startedBy: run.id };
+  line.workers.set(id, worker);
+  saveLine(line);
+  slog("info", "fragment.planner.spawned", { lineId: line.id, workerId: id, runId: run.id, fragment: fragment.name });
+  broadcast(line, "worker_spawned", { worker: { id, name, status: worker.status, role: worker.role, node: nodeId,
+    kind: worker.kind, ...scopeSummary(worker, line.workers) } });
+  spawnWorker(line, worker, worker.prompt, false);
+  return { ok: true, worker };
+}
+
+// After a router restart the planner gets one new turn in its session. A planner without a session
+// and without a handoff cannot go on.
+function resumeFragmentPlanner(line, run, fragment, stoppedMembers) {
+  const planner = line.workers.get(fragment.planner);
+  if (!planner.sessionId && !planner.handoff) {
+    return { ok: false, error: "the router restarted before the fragment planner had a session" };
+  }
+  const list = stoppedMembers.length ? stoppedMembers.map((w) => `${w.name} (${w.id})`).join(", ") : "none";
+  const out = deliverToInstance(line, planner, "ROUTER RESTARTED - the router restarted while this fragment ran. "
+    + `These members stopped: ${list}. Continue them with feedback, start new members, or conclude.`);
+  return out && out.ok === false ? { ok: false, error: `the fragment planner cannot go on: ${out.error}` } : { ok: true };
+}
+
+// The runtime of the repository fragment slot (fragment-runtime.js).
 const fragmentRuntime = createFragmentRuntime({ saveLine, slog, broadcast, runningCount, workerCap: WORKER_CAP,
   gitHead, createOwnWorktree: createFragmentMember, createSourceChecker, createIntegration, stopWorker, completeRun,
-  startFragmentPlanner: () => ({ ok: false, error: "fragment planners are not supported yet" }) });
+  startFragmentPlanner, resumeFragmentPlanner });
 setFragmentDelivery((line, run, result) => {
   // A starter that is no real run (no fragment state) cannot take the message.
   if (!run.fragments || typeof run.fragments !== "object") return false;
   fragmentRuntime.receive(line, run, result);
   return true;
 });
+
+// Deletes the folder of a fragment planner. Only a folder under <workdir>/fragments is deleted.
+// A planner has no worktree of a repository: git worktree remove never runs for it.
+function removeFragmentPlannerFolder(line, worker) {
+  const base = path.resolve(line.workdir, "fragments") + path.sep;
+  const folder = worker.worktreePath ? path.resolve(worker.worktreePath) : "";
+  if (!folder.startsWith(base)) {
+    return slog("warn", "worker.remove.folder_refused", { lineId: line.id, workerId: worker.id, folder });
+  }
+  try {
+    fs.rmSync(folder, { recursive: true, force: true });
+  } catch (error) {
+    slog("warn", "worker.remove.folder", { lineId: line.id, workerId: worker.id, folder, error: error.message });
+  }
+}
 
 function sendFailure(res, out) {
   const { ok, status, ...body } = out;
@@ -2984,6 +3086,7 @@ const routeRequest = (req, res) => {
     }
     line.workers.delete(worker.id);
     if (worker.runner === "script") removeCheckFiles(line, worker);
+    if (isFragmentPlanner(worker)) removeFragmentPlannerFolder(line, worker);
     // Discard the local work of a removed implementor or integration
     // validator: drop its worktree and branch so the name and branch can
     // be reused. Standard validators share the implementor's worktree -
@@ -3653,7 +3756,7 @@ function loadLines() {
         if (w.role === "validator") continue;
         if (w.runner === "wait") { workers.set(w.id, { ...restoreWait(w, meta.id), ...memberFieldsOf(w) }); continue; }
         workers.set(w.id, { id: w.id, lineId: meta.id, name: w.name,
-          role: "implementor",
+          role: w.role === "coordinator" ? "coordinator" : "implementor",
           validates: null, prompt: typeof w.prompt === "string" ? w.prompt : null,
           rolePrompt: typeof w.rolePrompt === "string" && w.rolePrompt ? w.rolePrompt : null,
           taskPrompt: typeof w.taskPrompt === "string" && w.taskPrompt ? w.taskPrompt : null,

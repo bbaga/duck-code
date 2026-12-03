@@ -8,7 +8,7 @@ const { render, TASK_MARKER, TASK_MARKER_LINE } = require("./template");
 const { isRouterVariable } = require("./fields");
 const { introspect } = require("./call-fields");
 const { CHANGESET_LIMIT } = require("./changeset");
-const { pipelineCapabilities } = require("./line-graph");
+const { pipelineCapabilities, scopeOf } = require("./line-graph");
 const { stageOf, maxRoundsOf } = require("./choreography");
 const { fragmentSummary } = require("./repo-fragments");
 const { scopedGraph } = require("./graph-scope");
@@ -145,7 +145,9 @@ function integrationRouterValues({ line, nodeId, workerId, workerName, manifest,
 // The generated protocol section of a node (task C8). Only a coordinator gets text: the prompts of
 // the other nodes stay as they are. The text follows ASD-STE100. It comes from the same data as
 // GET /api/protocol/lines/:id/interactions, so it lists the fields the router enforces.
-function protocolSection(resolved, nodeId, routerUrl, lineId) {
+// With options.instanceId the section is for a fragment planner: the calls go to the instance path, the
+// plan approval rule does not apply, and only the nodes of the fragment of the caller show.
+function protocolSection(resolved, nodeId, routerUrl, lineId, { instanceId } = {}) {
   if (!resolved || !has(resolved.nodes, nodeId)) throw new Error(`unknown node '${nodeId}'`);
   const node = resolved.nodes[nodeId];
   const type = has(resolved.types, node.type) ? resolved.types[node.type] : undefined;
@@ -154,7 +156,11 @@ function protocolSection(resolved, nodeId, routerUrl, lineId) {
   if (typeof routerUrl !== "string" || routerUrl === "") throw new Error("protocolSection needs the router URL");
   if (typeof lineId !== "string" || lineId === "") throw new Error("protocolSection needs the line id");
 
-  const { interactions } = introspect(resolved, nodeId);
+  const scope = instanceId ? scopeOf(resolved, nodeId) : null;
+  const callBase = instanceId
+    ? `${routerUrl}/api/protocol/lines/${lineId}/instances/${instanceId}/interactions`
+    : `${routerUrl}/api/protocol/lines/${lineId}/interactions`;
+  const { interactions } = introspect(resolved, nodeId, scope);
   const out = ["## Calls"];
   if (interactions.length === 0) {
     out.push("No call is allowed for this node. Do not start or change other nodes.");
@@ -165,25 +171,28 @@ function protocolSection(resolved, nodeId, routerUrl, lineId) {
     "Each call is a curl command. Replace each <value> with a real value.",
     "Fill every required field. Add an optional field only when you need it. Do not add other fields.",
     "If the router answers 400, read the lists \"missing\", \"invalid\" and \"unexpected\". Fix the call. Send it again.",
-    "If the router answers 409 \"plan not approved\", stop and wait for PLAN APPROVED.",
+    ...(instanceId ? [] : ["If the router answers 409 \"plan not approved\", stop and wait for PLAN APPROVED."]),
   ].join("\n"));
   for (const interaction of interactions) {
     for (const target of interaction.to) {
       const targetType = resolved.types[resolved.nodes[target.node].type];
-      const lines = [`### ${interaction.name}: node '${target.node}'`];
-      if (targetType && targetType.description) lines.push(`Node '${target.node}': ${targetType.description}`);
+      const toStarter = instanceId && interaction.target === "starter";
+      const lines = [toStarter ? `### ${interaction.name}` : `### ${interaction.name}: node '${target.node}'`];
+      if (!toStarter && targetType && targetType.description) {
+        lines.push(`Node '${target.node}': ${targetType.description}`);
+      }
       lines.push(interaction.description);
       if (interaction.target === "chosen") {
         lines.push(`Use this call only for an instance of node '${target.node}'. Put its id in the field "instance".`);
       }
       lines.push("Run this call:");
       const payload = [];
-      if (interaction.target !== "chosen") payload.push(`"to":"${target.node}"`);
+      if (interaction.target !== "chosen" && !toStarter) payload.push(`"to":"${target.node}"`);
       for (const [field, info] of Object.entries(target.fields)) {
         if (/optional$/.test(info.expected)) continue;
         payload.push(`${JSON.stringify(field)}:"<${field}>"`);
       }
-      lines.push(`curl -s -X POST ${routerUrl}/api/protocol/lines/${lineId}/interactions/${interaction.name} \\`);
+      lines.push(`curl -s -X POST ${callBase}/${interaction.name} \\`);
       lines.push("  -H 'Content-Type: application/json' \\");
       lines.push(`  -d '{${payload.join(",")}}'`);
       lines.push("Fields:");
@@ -193,9 +202,11 @@ function protocolSection(resolved, nodeId, routerUrl, lineId) {
       out.push(lines.join("\n"));
     }
   }
-  const gates = gateLines(resolved);
+  const gates = gateLines(resolved, scope);
   if (gates.length) out.push(["## Gates", ...gates].join("\n"));
-  if (pipelineCapabilities(resolved).chains) out.push(["## Chains", ...chainLines(resolved, nodeId)].join("\n"));
+  if (pipelineCapabilities(resolved, scope).chains) {
+    out.push(["## Chains", ...chainLines(resolved, nodeId, scope)].join("\n"));
+  }
   return out.join("\n\n");
 }
 
@@ -306,5 +317,20 @@ function plannerRouterValues({ line, nodeId, port, workerCap, graph }) {
   };
 }
 
+// The router values of a fragment planner: like the line planner, but its calls go to its own instance
+// path, and it gets no list of repository fragments.
+function fragmentPlannerRouterValues({ line, nodeId, port, workerCap, graph, instanceId }) {
+  if (!graph) throw new Error("fragmentPlannerRouterValues needs the graph of the line");
+  if (!instanceId) throw new Error("fragmentPlannerRouterValues needs the instance id");
+  const router = routerUrl(port);
+  return {
+    line: lineValues(line),
+    node: { id: nodeId },
+    router: { ...router, workerCap },
+    protocol: protocolSection(graph, nodeId, router.url, line.id, { instanceId }),
+    pipeline: { has: pipelineCapabilities(graph, scopeOf(graph, nodeId)) },
+  };
+}
+
 module.exports = { buildPrompt, buildPromptParts, workerRouterValues, validatorRouterValues, integrationRouterValues,
-  plannerRouterValues, protocolSection, repoFragmentsSection, gateLines, chainLines, startedNodes };
+  plannerRouterValues, fragmentPlannerRouterValues, protocolSection, repoFragmentsSection, gateLines, chainLines, startedNodes };

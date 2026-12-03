@@ -36,6 +36,7 @@ function restoreFragment(saved, key) {
     results: (Array.isArray(saved.results) ? saved.results : []).filter(isObject).map((r) => ({
       entry: text(r.entry), from: text(r.from), outcome: text(r.outcome), text: text(r.text),
       final: r.final !== false })),
+    planner: typeof saved.planner === "string" ? saved.planner : null,
     reason: typeof saved.reason === "string" ? saved.reason : null };
 }
 
@@ -64,13 +65,13 @@ function restoreFragmentRun(saved, lineId) {
 // What the dashboard shows of a run: each fragment without the full text of its results.
 function fragmentRunView(run) {
   return Object.values(run.fragments || {}).map((f) => ({ name: f.name, file: f.file, scopePath: f.scopePath,
-    status: f.status, members: f.members, reason: f.reason,
+    status: f.status, members: f.members, planner: f.planner || null, reason: f.reason,
     results: f.results.map(({ entry, from, outcome, final }) => ({ entry, from, outcome, final })) }));
 }
 
 function createFragmentRuntime(deps) {
   const { saveLine, slog, broadcast, runningCount, workerCap, gitHead, createOwnWorktree, createSourceChecker,
-    createIntegration, startFragmentPlanner, stopWorker, completeRun } = deps;
+    createIntegration, startFragmentPlanner, resumeFragmentPlanner, stopWorker, completeRun } = deps;
 
   const runsOf = (line) => [...line.workers.values()].filter((w) => w.runner === "fragment");
   // A run that has no fragment state is not ours to drive.
@@ -180,6 +181,7 @@ function createFragmentRuntime(deps) {
     if (member) {
       Object.assign(member, memberFields);
       fragment.members.push(member.id);
+      if (workspace === "coordinator") fragment.planner = member.id;
     }
     saveLine(line);
   }
@@ -269,7 +271,7 @@ function createFragmentRuntime(deps) {
       const group = groups.find((g) => g.slot === slotId && g.name === fragment.name && g.repo === source.repo);
       run.fragments[fragment.name] = { name: fragment.name, file: fragment.file, scope: group.scope,
         scopePath: group.scopePath, status: "running", entries: group.entry || [], members: [], results: [],
-        reason: null };
+        planner: null, reason: null };
       if (!(group.entry && group.entry.length)) {
         failFragment(line, run, run.fragments[fragment.name], "the fragment has no entry nodes");
       }
@@ -281,6 +283,10 @@ function createFragmentRuntime(deps) {
     return { ok: true, worker: run };
   }
 
+  const hasPlanner = (line, run, fragment) => {
+    const group = groupOf(line, run, fragment);
+    return !!(fragment.planner || (group && group.planner));
+  };
   const fragmentOf = (run, member) => Object.values(run.fragments).find((f) => f.scope === member.fragmentScope);
 
   // A member delivered to the slot. A fragment without a planner ends when every entry has a final result.
@@ -289,8 +295,8 @@ function createFragmentRuntime(deps) {
     if (!fragment || fragment.status !== "running" || run.status !== "running") return;
     fragment.results.push({ entry: from.fragmentEntry, from: from.id, outcome, text: text || "",
       final: final !== false });
-    const group = groupOf(line, run, fragment);
-    if (!(group && group.planner)) {
+    // A fragment with a planner ends with the "conclude" of the planner only.
+    if (!hasPlanner(line, run, fragment)) {
       const finals = fragment.results.filter((r) => r.final);
       if (fragment.entries.every((e) => finals.some((r) => r.entry === e))) {
         fragment.status = finals.every((r) => PASSING.includes(r.outcome)) ? "pass" : "fail";
@@ -316,6 +322,13 @@ function createFragmentRuntime(deps) {
     if (!run || run.runner !== "fragment" || run.status !== "running" || !ENDED.includes(member.status)) return;
     const fragment = fragmentOf(run, member);
     if (!fragment || fragment.status !== "running") return;
+    if (hasPlanner(line, run, fragment)) {
+      // The planner coordinates the other members: it handles their end. Its own end fails the fragment.
+      // A planner that failed while it started is not recorded yet.
+      if (member.id !== fragment.planner && !(fragment.planner === null && member.role === "coordinator")) return;
+      failFragment(line, run, fragment, `the fragment planner ended ${member.status} without conclude`);
+      return finishIfDone(line, run);
+    }
     const hasResult = fragment.results.some((r) => r.from === member.id && r.final);
     if (hasResult) return;
     failFragment(line, run, fragment, `${member.fragmentNode || member.node} ended ${member.status} without a result`);
@@ -327,12 +340,31 @@ function createFragmentRuntime(deps) {
   function recoverAfterLoad(line) {
     for (const run of runningRuns(line)) {
       for (const fragment of Object.values(run.fragments)) {
+        if (fragment.status === "running" && fragment.planner) {
+          resumePlanner(line, run, fragment);
+          continue;
+        }
         const lost = fragment.members.some((id) => !fragment.results.some((r) => r.from === id && r.final));
         if (lost) failFragment(line, run, fragment, "the router restarted while the member ran");
       }
       finishIfDone(line, run);
     }
     drainPending(line);
+  }
+
+  // A planner fragment goes on: the planner learns which members stopped and decides what to do.
+  function resumePlanner(line, run, fragment) {
+    const planner = line.workers.get(fragment.planner);
+    if (!planner) return failFragment(line, run, fragment, "the fragment planner is missing after the router restart");
+    const stopped = fragment.members.filter((id) => id !== planner.id)
+      .map((id) => line.workers.get(id)).filter((w) => w && w.status === "stopped");
+    let out;
+    try {
+      out = resumeFragmentPlanner(line, run, fragment, stopped);
+    } catch (error) {
+      out = { ok: false, error: error.message };
+    }
+    if (!out || !out.ok) failFragment(line, run, fragment, (out && out.error) || "the fragment planner did not resume");
   }
 
   return { createFragmentRun, drainPending, receive, concludeFragment, memberEnded, stop, reportText, recoverAfterLoad };
