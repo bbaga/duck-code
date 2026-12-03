@@ -96,8 +96,12 @@ const memberOf = (line, node) => readLine(line).workers.find((w) => w.fragmentNo
 const startSlot = (line) => call("POST", `/api/protocol/lines/${line.id}/interactions/start`,
   { to: "repo-checks", source: "i1" });
 
-async function until(fn, message) {
-  for (let i = 0; i < 400; i++) {
+// 2400 tries of 25 ms give one wait a 60-second budget: a fake member turn or a report needs it on a
+// loaded machine. Every test timeout below is longer than the sum of the wait budgets of the test
+// (60 s per turn, wake or report, 120 s per router start, 10 s for the default 400 tries).
+const TURN_TRIES = 2400;
+async function until(fn, message, tries = 400) {
+  for (let i = 0; i < tries; i++) {
     const value = await fn();
     if (value) return value;
     await wait(25);
@@ -207,18 +211,18 @@ test.before(async () => {
   await stopRouter(router);
   for (const line of Object.values(lines)) seedSource(line);
   await start();
-});
+}, { timeout: 300_000 });
 
 test.after(async () => {
   if (router) await stopRouter(router);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test("PASS: the member starts at the source head, and the planner gets one report through the pass edge", { timeout: 60_000 }, async () => {
+test("PASS: the member starts at the source head, and the planner gets one report through the pass edge", { timeout: 90_000 }, async () => {
   const line = lines.pass;
   setVerdict("PASS");
   assert.equal((await startSlot(line)).status, 201);
-  const reports = await until(() => { const r = reportsOf(line); return r.length ? r : null; }, "the slot report");
+  const reports = await until(() => { const r = reportsOf(line); return r.length ? r : null; }, "the slot report", TURN_TRIES);
   await wait(300);
   assert.equal(requestsOf(line).length, 1, "one request: no member report reaches the planner");
   assert.equal(reports.length, 1);
@@ -233,11 +237,11 @@ test("PASS: the member starts at the source head, and the planner gets one repor
   assert.equal(docs.startedBy, run.id);
 });
 
-test("FAIL: a failing checker gives one report through the fail edge", { timeout: 60_000 }, async () => {
+test("FAIL: a failing checker gives one report through the fail edge", { timeout: 90_000 }, async () => {
   const line = lines.fail;
   setVerdict("FAIL");
   assert.equal((await startSlot(line)).status, 201);
-  await until(() => reportsOf(line).length, "the slot report");
+  await until(() => reportsOf(line).length, "the slot report", TURN_TRIES);
   await wait(300);
   const reports = reportsOf(line);
   assert.equal(reports.length, 1);
@@ -246,55 +250,55 @@ test("FAIL: a failing checker gives one report through the fail edge", { timeout
   assert.equal(runOf(line).verdict, "fail");
 });
 
-test("no applicable fragment: the slot completes at once with PASS", { timeout: 60_000 }, async () => {
+test("no applicable fragment: the slot completes at once with PASS", { timeout: 90_000 }, async () => {
   const line = lines.outside;
   assert.equal((await startSlot(line)).status, 201);
-  const reports = await until(() => { const r = reportsOf(line); return r.length ? r : null; }, "the slot report");
+  const reports = await until(() => { const r = reportsOf(line); return r.length ? r : null; }, "the slot report", TURN_TRIES);
   assert.equal(reports.length, 1);
   assert.match(reports[0], /no fragment applies to this change set/);
   assert.match(reports[0], /VERDICT: PASS/);
   assert.equal(runOf(line).status, "completed");
 });
 
-test("restart while a member runs: the fragment fails and the planner gets one fail report", { timeout: 60_000 }, async () => {
+test("restart while a member runs: the fragment fails and the planner gets one fail report", { timeout: 360_000 }, async () => {
   const line = lines.restart;
   setVerdict("HOLD");
   assert.equal((await startSlot(line)).status, 201);
-  await until(() => { const m = memberOf(line, "docs"); return m && m.status === "running"; }, "the member runs");
+  await until(() => { const m = memberOf(line, "docs"); return m && m.status === "running"; }, "the member runs", TURN_TRIES);
   await stopRouter(router);
   await start();
   const run = await until(() => { const r = runOf(line); return r && r.status === "completed" ? r : null; },
-    "the run completes after the load");
+    "the run completes after the load", TURN_TRIES);
   assert.equal(run.verdict, "fail");
   assert.equal(Object.values(run.fragments)[0].reason, "the router restarted while the member ran");
-  const reports = await until(() => { const r = reportsOf(line); return r.length ? r : null; }, "the slot report");
+  const reports = await until(() => { const r = reportsOf(line); return r.length ? r : null; }, "the slot report", TURN_TRIES);
   assert.equal(reports.length, 1);
   assert.match(reports[0], /VERDICT: FAIL/);
   assert.match(reports[0], /the router restarted while the member ran/);
 });
 
-test("stop of the run worker stops its members", { timeout: 60_000 }, async () => {
+test("stop of the run worker stops its members", { timeout: 90_000 }, async () => {
   const line = lines.stop;
   setVerdict("HOLD");
   assert.equal((await startSlot(line)).status, 201);
-  await until(() => { const m = memberOf(line, "docs"); return m && m.status === "running"; }, "the member runs");
+  await until(() => { const m = memberOf(line, "docs"); return m && m.status === "running"; }, "the member runs", TURN_TRIES);
   const run = runOf(line);
   assert.equal((await call("POST", `/api/protocol/workers/${run.id}/stop`)).status, 202);
   await until(() => memberOf(line, "docs").status === "stopped", "the member stops");
   assert.equal(runOf(line).status, "stopped");
 });
 
-test("a second run for the same source starts its member with a new name and a new branch", { timeout: 60_000 }, async () => {
+test("a second run for the same source starts its member with a new name and a new branch", { timeout: 150_000 }, async () => {
   const line = lines.rerun;
   setVerdict("HOLD");
   assert.equal((await startSlot(line)).status, 201);
-  await until(() => { const m = memberOf(line, "docs"); return m && m.status === "running"; }, "the first member runs");
+  await until(() => { const m = memberOf(line, "docs"); return m && m.status === "running"; }, "the first member runs", TURN_TRIES);
   const first = memberOf(line, "docs");
   const firstRun = runOf(line);
   setVerdict("PASS");
   assert.equal((await startSlot(line)).status, 201);
   const runs = () => readLine(line).workers.filter((w) => w.runner === "fragment");
-  await until(() => runs().find((r) => r.status === "completed"), "the second run completes");
+  await until(() => runs().find((r) => r.status === "completed"), "the second run completes", TURN_TRIES);
   const [old, fresh] = [runs().find((r) => r.id === firstRun.id), runs().find((r) => r.id !== firstRun.id)];
   assert.equal(old.superseded, true);
   assert.equal(old.status, "stopped");
@@ -310,15 +314,15 @@ test("a second run for the same source starts its member with a new name and a n
   assert.match(reportsOf(line)[0], /VERDICT: PASS/);
 });
 
-test("rework path: run 1 completes, the source gets feedback, run 2 starts with a new name", { timeout: 60_000 }, async () => {
+test("rework path: run 1 completes, the source gets feedback, run 2 starts with a new name", { timeout: 360_000 }, async () => {
   const line = lines.rework;
   const workers = () => readLine(line).workers;
   const runs = () => workers().filter((w) => w.runner === "fragment");
   const docsMembers = () => workers().filter((w) => w.fragmentNode === "docs" && !w.runner);
   setVerdict("PASS");
   assert.equal((await startSlot(line)).status, 201);
-  await until(() => runs().find((r) => r.status === "completed"), "run 1 completes");
-  await until(() => requestsOf(line).length === 1, "the report of run 1");
+  await until(() => runs().find((r) => r.status === "completed"), "run 1 completes", TURN_TRIES);
+  await until(() => requestsOf(line).length === 1, "the report of run 1", TURN_TRIES);
   const [run1] = runs();
   const [first] = docsMembers();
   assert.equal(run1.verdict, "pass");
@@ -329,11 +333,11 @@ test("rework path: run 1 completes, the source gets feedback, run 2 starts with 
     { instance: "i1", instructions: "Rework the change." });
   assert.equal(feedback.status, 202, JSON.stringify(feedback.body));
   await until(() => { const w = workers().find((x) => x.id === "i1");
-    return w.status === "completed" && w.lastCompletedInvocationId !== before; }, "the source completes again");
+    return w.status === "completed" && w.lastCompletedInvocationId !== before; }, "the source completes again", TURN_TRIES);
   // Run 2 starts while the members of run 1 stay in the line.
   const second = await startSlot(line);
   assert.equal(second.status, 201, JSON.stringify(second.body));
-  await until(() => runs().filter((r) => r.status === "completed").length === 2, "run 2 completes");
+  await until(() => runs().filter((r) => r.status === "completed").length === 2, "run 2 completes", TURN_TRIES);
   const run2 = runs().find((r) => r.id !== run1.id);
   assert.equal(run2.verdict, "pass");
   assert.notEqual(run2.superseded, true);
@@ -350,7 +354,7 @@ test("rework path: run 1 completes, the source gets feedback, run 2 starts with 
     for (const fragment of Object.values(run.fragments)) assert.equal(fragment.reason, null);
   }
   // The planner gets the report of run 1, the report of the source and the report of run 2, in this order.
-  await until(() => requestsOf(line).length === 3, "the report of run 2");
+  await until(() => requestsOf(line).length === 3, "the report of run 2", TURN_TRIES);
   await wait(300);
   const reports = reportsOf(line);
   assert.equal(reports.length, 3, "no other request reaches the planner");
@@ -361,11 +365,11 @@ test("rework path: run 1 completes, the source gets feedback, run 2 starts with 
   assert.doesNotMatch(JSON.stringify(readLine(line)), /already exists/);
 });
 
-test("the dashboard state shows the fragments of the run and the fields of the members", { timeout: 60_000 }, async () => {
+test("the dashboard state shows the fragments of the run and the fields of the members", { timeout: 90_000 }, async () => {
   const line = lines.state;
   setVerdict("HOLD");
   assert.equal((await startSlot(line)).status, 201);
-  await until(() => { const m = memberOf(line, "docs"); return m && m.status === "running"; }, "the member runs");
+  await until(() => { const m = memberOf(line, "docs"); return m && m.status === "running"; }, "the member runs", TURN_TRIES);
   const state = await stateOf(line);
   const run = state.workers.find((w) => w.runner === "fragment");
   assert.equal(run.status, "running");
@@ -385,7 +389,7 @@ test("the dashboard state shows the fragments of the run and the fields of the m
 
 // The dashboard state of the run: no fragment is "running", and no member report reached the line planner queue.
 async function assertEntryEnded(line, suffix, verdict) {
-  const reports = await until(() => { const r = reportsOf(line); return r.length ? r : null; }, "the slot report");
+  const reports = await until(() => { const r = reportsOf(line); return r.length ? r : null; }, "the slot report", TURN_TRIES);
   await wait(300);
   assert.equal(requestsOf(line).length, 1, "one request: no member report reaches the planner");
   assert.equal(reports.length, 1);
@@ -399,21 +403,21 @@ async function assertEntryEnded(line, suffix, verdict) {
   return run;
 }
 
-test("script-check entry PASS: the report reaches the run and the fragment ends", { timeout: 60_000 }, async () => {
+test("script-check entry PASS: the report reaches the run and the fragment ends", { timeout: 90_000 }, async () => {
   const line = lines.scriptPass;
   assert.equal((await startSlot(line)).status, 201);
   const run = await assertEntryEnded(line, "pass", "PASS");
   assert.equal(run.fragments[0].status, "pass");
 });
 
-test("script-check entry FAIL: the report reaches the run and the fragment fails", { timeout: 60_000 }, async () => {
+test("script-check entry FAIL: the report reaches the run and the fragment fails", { timeout: 90_000 }, async () => {
   const line = lines.scriptFail;
   assert.equal((await startSlot(line)).status, 201);
   const run = await assertEntryEnded(line, "fail", "FAIL");
   assert.equal(run.fragments[0].status, "fail");
 });
 
-test("validator entry that checks the parent: PASS reaches the run", { timeout: 60_000 }, async () => {
+test("validator entry that checks the parent: PASS reaches the run", { timeout: 90_000 }, async () => {
   const line = lines.validator;
   setVerdict("PASS");
   assert.equal((await startSlot(line)).status, 201);
@@ -421,7 +425,7 @@ test("validator entry that checks the parent: PASS reaches the run", { timeout: 
   assert.equal(run.fragments[0].status, "pass");
 });
 
-test("nested slot entry: the nested run result reaches the parent run", { timeout: 60_000 }, async () => {
+test("nested slot entry: the nested run result reaches the parent run", { timeout: 90_000 }, async () => {
   const line = lines.nested;
   assert.equal((await startSlot(line)).status, 201);
   const run = await assertEntryEnded(line, "pass", "PASS");

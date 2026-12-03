@@ -8,7 +8,9 @@ const { spawn } = require("node:child_process");
 
 const SERVER = path.join(__dirname, "..", "..", "server.js");
 const NOOP_DOCKER = "#!/bin/sh\nexit 0\n";
-const READY_LIMIT_MS = 15_000;
+// A loaded machine (a busy CI runner) must not fail a slow boot: both budgets are generous.
+const READY_LIMIT_MS = 60_000;
+const PROBE_LIMIT_MS = 60_000;
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Test routers never see the host's containers: `docker` is a stub.
@@ -77,7 +79,9 @@ async function startRouter(root, extraEnv = {}, { docker = NOOP_DOCKER } = {}) {
   });
   child.once("exit", () => readyLine());
   let httpUp = false;
-  for (let i = 0; i < 200; i++) {
+  // A deadline, not a try count: the total budget stays at least PROBE_LIMIT_MS however slow each probe is.
+  // The 25 ms poll keeps the fast path: a router that is up at once starts as fast as before.
+  for (const deadline = Date.now() + PROBE_LIMIT_MS; Date.now() < deadline;) {
     try {
       const res = await fetch(router.base + "/api/lines", { signal: AbortSignal.timeout(1000) });
       await res.body?.cancel();

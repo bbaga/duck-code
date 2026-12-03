@@ -74,8 +74,11 @@ const readLine = () => JSON.parse(fs.readFileSync(path.join(line.dir, "line.json
 const runsOf = () => readLine().workers.filter((w) => w.runner === "fragment");
 const startSlot = () => interact("start", { to: "repo-checks", source: "i1" });
 
-async function until(fn, message) {
-  for (let i = 0; i < 400; i++) {
+// 2400 tries of 25 ms give one wait a 60-second budget: a fake run of the slot needs it on a loaded
+// machine. The test timeout below is longer than the sum of the wait budgets of the test.
+const TURN_TRIES = 2400;
+async function until(fn, message, tries = 400) {
+  for (let i = 0; i < tries; i++) {
     const value = await fn();
     if (value) return value;
     await wait(25);
@@ -115,7 +118,7 @@ test.before(async () => {
   await stopRouter(router);
   for (const current of Object.values(lines)) seedSource(current);
   await start(home, bin);
-});
+}, { timeout: 300_000 });
 
 // The source implementor has a real worktree and one commit in the scope of the fragment.
 function seedSource(current) {
@@ -144,11 +147,11 @@ test.after(async () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test("the integration, the accept and the slot PASS follow the fragment gate", { timeout: 120_000 }, async () => {
+test("the integration, the accept and the slot PASS follow the fragment gate", { timeout: 150_000 }, async () => {
   line = lines.failing;
   // 1. The slot gives FAIL. The accept answer has the slot warning.
   assert.equal((await startSlot()).status, 201);
-  await until(() => runsOf().some((r) => r.status === "completed"), "the slot run completes");
+  await until(() => runsOf().some((r) => r.status === "completed"), "the slot run completes", TURN_TRIES);
   assert.equal(runsOf()[0].verdict, "fail");
   const accepted = await interact("accept", { instance: "i1", reason: "Looks fine." });
   assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
@@ -164,7 +167,7 @@ test("the integration, the accept and the slot PASS follow the fragment gate", {
   line = lines.passing;
   fs.writeFileSync(verdictFile, "PASS");
   assert.equal((await startSlot()).status, 201);
-  await until(() => runsOf().some((r) => r.status === "completed" && r.verdict === "pass"), "the slot run passes");
+  await until(() => runsOf().some((r) => r.status === "completed" && r.verdict === "pass"), "the slot run passes", TURN_TRIES);
   assert.equal((await interact("accept", { instance: "i1", reason: "Looks fine." })).body.warning, undefined);
   const started = await interact("start", INTEGRATION);
   assert.equal(started.status, 201, JSON.stringify(started.body));

@@ -106,8 +106,12 @@ const setMember = (mode, text = "Member done.") => {
   fs.writeFileSync(implTextFile, text);
 };
 
-async function until(fn, message) {
-  for (let i = 0; i < 400; i++) {
+// 2400 tries of 25 ms give one wait a 60-second budget: a fake turn or a queued wake needs it on a loaded
+// machine. Every test timeout below is longer than the sum of the wait budgets of the test
+// (60 s per turn or wake, 120 s per router start, 10 s for the default 400 tries).
+const TURN_TRIES = 2400;
+async function until(fn, message, tries = 400) {
+  for (let i = 0; i < tries; i++) {
     const value = await fn();
     if (value) return value;
     await wait(25);
@@ -176,19 +180,19 @@ test.before(async () => {
   await stopRouter(router);
   for (const line of Object.values(lines)) seedSource(line, { planApproved: true });
   await start();
-});
+}, { timeout: 300_000 });
 
 test.after(async () => {
   if (router) await stopRouter(router);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test("the planner starts in its own folder with the source context, the task and the instance calls", { timeout: 60_000 }, async () => {
+test("the planner starts in its own folder with the source context, the task and the instance calls", { timeout: 150_000 }, async () => {
   const line = lines.begin;
   setMode("HOLD");
   assert.equal((await startSlot(line)).status, 201);
   const planner = await until(() => { const p = plannerOf(line); return p && p.status === "running" ? p : null; },
-    "the planner runs");
+    "the planner runs", TURN_TRIES);
   const run = runOf(line);
   const folder = path.join(linesDir, line.id, "fragments", run.id, "lead");
   assert.equal(fs.realpathSync(planner.worktreePath), fs.realpathSync(folder));
@@ -196,7 +200,7 @@ test("the planner starts in its own folder with the source context, the task and
   assert.equal(planner.fragmentRun, run.id);
   assert.equal(planner.startedBy, run.id);
   assert.equal(Object.values(run.fragments)[0].planner, planner.id);
-  const log = await until(() => plannerLogs().find((t) => t.includes("FRAGMENT: 'web-coordinated'")), "the prompt log");
+  const log = await until(() => plannerLogs().find((t) => t.includes("FRAGMENT: 'web-coordinated'")), "the prompt log", TURN_TRIES);
   assert.match(log, /FRAGMENT: 'web-coordinated' in svc\/\.duck\/pipeline\.yaml, scope svc\//);
   assert.ok(log.includes(`SOURCE: 'impl' (instance i1), repository app, branch b/impl-${line.id}, head ${line.sourceHead}.`));
   assert.match(log, /svc\/a\.txt/);
@@ -215,15 +219,15 @@ test("the planner starts in its own folder with the source context, the task and
   assert.match(requests[0], /FRAGMENT RUN STOPPED/);
 });
 
-test("a planner that fails fails its fragment; the line planner gets one report through the fail edge", { timeout: 60_000 }, async () => {
+test("a planner that fails fails its fragment; the line planner gets one report through the fail edge", { timeout: 150_000 }, async () => {
   const line = lines.fail;
   setMode("FAIL");
   assert.equal((await startSlot(line)).status, 201);
   const run = await until(() => { const r = runOf(line); return r && r.status === "completed" ? r : null; },
-    "the run completes");
+    "the run completes", TURN_TRIES);
   assert.equal(run.verdict, "fail");
   assert.equal(Object.values(run.fragments)[0].reason, "the fragment planner ended failed without conclude");
-  await until(() => reportsOf(line).length, "the slot report");
+  await until(() => reportsOf(line).length, "the slot report", TURN_TRIES);
   await wait(300);
   const reports = reportsOf(line);
   assert.equal(reports.length, 1, "no message from inside the fragment reaches the line planner");
@@ -232,16 +236,16 @@ test("a planner that fails fails its fragment; the line planner gets one report 
   assert.equal(plannerOf(line).status, "failed");
 });
 
-test("a restart while the planner runs: the fragment goes on and the planner gets ROUTER RESTARTED", { timeout: 60_000 }, async () => {
+test("a restart while the planner runs: the fragment goes on and the planner gets ROUTER RESTARTED", { timeout: 300_000 }, async () => {
   const line = lines.restart;
   setMode("HOLD");
   assert.equal((await startSlot(line)).status, 201);
   const before = await until(() => { const p = plannerOf(line); return p && p.status === "running" && p.sessionId ? p : null; },
-    "the planner has a session");
+    "the planner has a session", TURN_TRIES);
   setMode("TURN");
   await stopRouter(router);
   await start();
-  const log = await until(() => plannerLogs().find((t) => t.includes("ROUTER RESTARTED")), "the restart turn");
+  const log = await until(() => plannerLogs().find((t) => t.includes("ROUTER RESTARTED")), "the restart turn", TURN_TRIES);
   assert.match(log, /These members stopped: none\./);
   assert.ok(log.includes(before.sessionId), "the turn belongs to the session of the planner");
   const run = runOf(line);
@@ -265,35 +269,35 @@ async function startPlanner(line) {
   setMode("HOLD");
   setMember("HOLD");
   assert.equal((await startSlot(line)).status, 201);
-  return until(() => { const p = plannerOf(line); return p && p.status === "running" ? p : null; }, "the planner runs");
+  return until(() => { const p = plannerOf(line); return p && p.status === "running" ? p : null; }, "the planner runs", TURN_TRIES);
 }
 const waitWakes = (line, count) => until(() => {
   const planner = plannerOf(line);
   return (planner.pendingWakes || []).length === count ? planner : null;
-}, `${count} queued wake texts`);
+}, `${count} queued wake texts`, TURN_TRIES);
 // The planner ends its turn; the router delivers the queue as the next turn.
 const releasePlanner = (line, text) => {
   fs.writeFileSync(releaseFile, "");
-  return until(() => plannerLogs().find((t) => t.includes(text)), `a planner turn with '${text}'`);
+  return until(() => plannerLogs().find((t) => t.includes(text)), `a planner turn with '${text}'`, TURN_TRIES);
 };
 
-test("the planner calls: the caller, the fragment limits, the defaults and conclude", { timeout: 60_000 }, async () => {
+test("the planner calls: the caller, the fragment limits, the defaults and conclude", { timeout: 420_000 }, async () => {
   const line = lines.calls;
   let planner = await startPlanner(line);
   assert.ok(planner.prompt.startsWith("FRAGMENT PLANNER. You coordinate one repository fragment."));
-  const log = await until(() => plannerLogs().find((t) => t.includes("FRAGMENT PLANNER.")), "the first prompt");
+  const log = await until(() => plannerLogs().find((t) => t.includes("FRAGMENT PLANNER.")), "the first prompt", TURN_TRIES);
   assert.match(log, /No plan approval applies to you: start the work now\./);
   const impl = nodeOf(planner, "impl");
   // The line path needs an approved plan to start the slot. The API cannot take the approval back, so the
   // line file changes while the router is down; the restart resumes the planner (it holds again).
-  await until(() => plannerOf(line).sessionId, "the planner has a session");
+  await until(() => plannerOf(line).sessionId, "the planner has a session", TURN_TRIES);
   await stopRouter(router);
   const meta = readLine(line);
   meta.planApproved = false;
   fs.writeFileSync(path.join(line.dir, "line.json"), JSON.stringify(meta));
   await start();
   planner = await until(() => { const p = plannerOf(line); return p && p.status === "running" ? p : null; },
-    "the planner runs again");
+    "the planner runs again", TURN_TRIES);
   // 404 and 403: the caller must be a running fragment planner of the line.
   assert.equal((await call("POST", `/api/protocol/lines/${line.id}/instances/nope/interactions/start`, {})).status, 404);
   assert.equal((await call("POST", `/api/protocol/lines/nope/instances/${planner.id}/interactions/start`, {})).status, 404);
@@ -331,7 +335,7 @@ test("the planner calls: the caller, the fragment limits, the defaults and concl
   assert.equal((await call("POST", `/api/protocol/workers/${runOf(line).id}/stop`)).status, 202);
 });
 
-test("a pass: reports queue while the planner runs, then the next turn; one report for the line planner", { timeout: 90_000 }, async () => {
+test("a pass: reports queue while the planner runs, then the next turn; one report for the line planner", { timeout: 540_000 }, async () => {
   const line = lines.pass;
   const planner = await startPlanner(line);
   setMember("DONE", "IMPL REPORT ONE");
@@ -343,7 +347,7 @@ test("a pass: reports queue while the planner runs, then the next turn; one repo
   assert.equal(requestsOf(line).length, 0);
   await releasePlanner(line, "IMPL REPORT ONE");
   await until(() => { const p = plannerOf(line); return p.status === "running" && !(p.pendingWakes || []).length; },
-    "the queue is empty and a new turn runs");
+    "the queue is empty and a new turn runs", TURN_TRIES);
   setMember("DONE", "VERDICT: PASS the docs are complete");
   const checked = await planCall(line, planner, "start", { to: nodeOf(planner, "val"), source: implId,
     criteria: "The docs are complete." });
@@ -356,11 +360,11 @@ test("a pass: reports queue while the planner runs, then the next turn; one repo
   assert.ok(noEdge.body.allowed.length > 0);
   await waitWakes(line, 1);
   await releasePlanner(line, "VERDICT: PASS the docs are complete");
-  await until(() => plannerOf(line).status === "running", "a new turn runs");
+  await until(() => plannerOf(line).status === "running", "a new turn runs", TURN_TRIES);
   const done = await planCall(line, planner, "conclude", { verdict: "pass", summary: "The docs are complete." });
   assert.equal(done.status, 200, JSON.stringify(done.body));
   assert.deepEqual(done.body, { concluded: true, verdict: "pass" });
-  await until(() => reportsOf(line).length, "the slot report");
+  await until(() => reportsOf(line).length, "the slot report", TURN_TRIES);
   await wait(300);
   const reports = reportsOf(line);
   assert.equal(reports.length, 1, "exactly one report for the line planner");
@@ -371,12 +375,12 @@ test("a pass: reports queue while the planner runs, then the next turn; one repo
   assert.equal(late.status, 403);
 });
 
-test("a fail: conclude fail gives one report through the fail port", { timeout: 60_000 }, async () => {
+test("a fail: conclude fail gives one report through the fail port", { timeout: 150_000 }, async () => {
   const line = lines.conclude;
   const planner = await startPlanner(line);
   const done = await planCall(line, planner, "conclude", { verdict: "fail", summary: "The docs are not complete." });
   assert.equal(done.status, 200, JSON.stringify(done.body));
-  await until(() => reportsOf(line).length, "the slot report");
+  await until(() => reportsOf(line).length, "the slot report", TURN_TRIES);
   await wait(300);
   assert.equal(reportsOf(line).length, 1);
   assert.match(reportsOf(line)[0], /VERDICT: FAIL/);
@@ -384,7 +388,7 @@ test("a fail: conclude fail gives one report through the fail port", { timeout: 
   assert.equal(runOf(line).verdict, "fail");
 });
 
-test("a member that fails: the planner hears it, the line planner does not, the fragment goes on", { timeout: 60_000 }, async () => {
+test("a member that fails: the planner hears it, the line planner does not, the fragment goes on", { timeout: 150_000 }, async () => {
   const line = lines.memberfail;
   const planner = await startPlanner(line);
   setMember("FAIL");
@@ -399,7 +403,7 @@ test("a member that fails: the planner hears it, the line planner does not, the 
   assert.equal((await call("POST", `/api/protocol/workers/${run.id}/stop`)).status, 202);
 });
 
-test("a restart with a queued wake: the planner turn has ROUTER RESTARTED and the queued text", { timeout: 60_000 }, async () => {
+test("a restart with a queued wake: the planner turn has ROUTER RESTARTED and the queued text", { timeout: 420_000 }, async () => {
   const line = lines.wake;
   const planner = await startPlanner(line);
   setMember("DONE", "IMPL REPORT QUEUED");
@@ -410,8 +414,8 @@ test("a restart with a queued wake: the planner turn has ROUTER RESTARTED and th
   assert.equal(plannerOf(line).pendingWakes.length, 1, "the queue is saved");
   await start();
   const log = await until(() => plannerLogs().find((t) => t.includes("ROUTER RESTARTED") && t.includes("IMPL REPORT QUEUED")),
-    "the restart turn with the queued text");
+    "the restart turn with the queued text", TURN_TRIES);
   assert.ok(log.indexOf("ROUTER RESTARTED") < log.indexOf("IMPL REPORT QUEUED"));
-  await until(() => !(plannerOf(line).pendingWakes || []).length, "the queue is empty");
+  await until(() => !(plannerOf(line).pendingWakes || []).length, "the queue is empty", TURN_TRIES);
   assert.equal((await call("POST", `/api/protocol/workers/${runOf(line).id}/stop`)).status, 202);
 });

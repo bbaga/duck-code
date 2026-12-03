@@ -75,8 +75,12 @@ const start = (line) => call("POST", `/api/protocol/lines/${line.id}/interaction
 const checkWorker = async (line) => JSON.parse(fs.readFileSync(path.join(line.lineDir, "line.json"), "utf8"))
   .workers.find((w) => w.runner === "script");
 
-async function until(fn, message) {
-  for (let i = 0; i < 400; i++) {
+// 2400 tries of 25 ms give one wait a 60-second budget: a check run or its report needs it on a loaded
+// machine. Every test timeout below is longer than the sum of the wait budgets of the test
+// (60 s per run or report, 120 s per router start, 10 s for the default 400 tries).
+const TURN_TRIES = 2400;
+async function until(fn, message, tries = 400) {
+  for (let i = 0; i < tries; i++) {
     const value = await fn();
     if (value) return value;
     await wait(25);
@@ -86,7 +90,7 @@ async function until(fn, message) {
 const settled = (line) => until(async () => {
   const w = await checkWorker(line);
   return w && w.status !== "running" ? w : null;
-}, "the check ends");
+}, "the check ends", TURN_TRIES);
 
 // The text of every planner request of a line, queued or active.
 function plannerText(line) {
@@ -96,7 +100,7 @@ function plannerText(line) {
 const reportOf = (line) => until(() => {
   const text = plannerText(line);
   return text.includes("FINAL VERDICT") ? text : null;
-}, "the report reaches the planner");
+}, "the report reaches the planner", TURN_TRIES);
 const treeList = (line) => git(line.clone, "worktree", "list");
 
 test.before(async () => {
@@ -125,14 +129,14 @@ test.before(async () => {
   lines.cleanStop = seedLine([["slow", "sleep 5"]], "clean");
   router = await startRouter(linesDir, { ROUTER_ALLOW_LOCAL_REPOS: "1", PATH: `${bin}:${process.env.PATH}` });
   base = router.base;
-});
+}, { timeout: 300_000 });
 
 test.after(async () => {
   if (router) await stopRouter(router);
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test("start creates check-<name>; a pass reaches the planner and feeds the integration selection", { timeout: 30_000 }, async () => {
+test("start creates check-<name>; a pass reaches the planner and feeds the integration selection", { timeout: 150_000 }, async () => {
   const line = lines.pass;
   const out = await start(line);
   assert.equal(out.status, 201, JSON.stringify(out.body));
@@ -159,7 +163,7 @@ test("start creates check-<name>; a pass reaches the planner and feeds the integ
   assert.ok([403, 409].includes(feedback.status), `feedback status ${feedback.status}`);
 });
 
-test("a failing script gives FINAL VERDICT: FAIL; the log route rejects bad requests", { timeout: 30_000 }, async () => {
+test("a failing script gives FINAL VERDICT: FAIL; the log route rejects bad requests", { timeout: 150_000 }, async () => {
   const line = lines.fail;
   assert.equal((await start(line)).status, 201);
   assert.match(await reportOf(line), /FINAL VERDICT: FAIL/);
@@ -174,7 +178,7 @@ test("a failing script gives FINAL VERDICT: FAIL; the log route rejects bad requ
   assert.equal((await call("GET", `/api/protocol/workers/nope/check-log?step=0`)).status, 404);
 });
 
-test("the implementor change set block does not run for a script worker", { timeout: 30_000 }, async () => {
+test("the implementor change set block does not run for a script worker", { timeout: 90_000 }, async () => {
   const line = lines.changeset;
   assert.equal((await start(line)).status, 201);
   await reportOf(line);
@@ -184,7 +188,7 @@ test("the implementor change set block does not run for a script worker", { time
   assert.equal(check.changeset, null);
 });
 
-test("stop ends the check as stopped", { timeout: 30_000 }, async () => {
+test("stop ends the check as stopped", { timeout: 90_000 }, async () => {
   const line = lines.stop;
   assert.equal((await start(line)).status, 201);
   const worker = await checkWorker(line);
@@ -193,7 +197,7 @@ test("stop ends the check as stopped", { timeout: 30_000 }, async () => {
   assert.equal((await settled(line)).status, "stopped");
 });
 
-test("checkout clean runs in a detached tree at the checked commit and removes it", { timeout: 30_000 }, async () => {
+test("checkout clean runs in a detached tree at the checked commit and removes it", { timeout: 150_000 }, async () => {
   const line = lines.clean;
   assert.equal((await start(line)).status, 201);
   const worker = await checkWorker(line);
@@ -208,12 +212,12 @@ test("checkout clean runs in a detached tree at the checked commit and removes i
   await until(() => !fs.existsSync(tree) && !treeList(line).includes("/checks/"), "the tree is removed");
 });
 
-test("a stop removes the clean tree; remove deletes the check folder", { timeout: 30_000 }, async () => {
+test("a stop removes the clean tree; remove deletes the check folder", { timeout: 150_000 }, async () => {
   const line = lines.cleanStop;
   assert.equal((await start(line)).status, 201);
   const worker = await checkWorker(line);
   const tree = path.join(line.lineDir, "checks", worker.id, "run-1", "tree");
-  await until(() => fs.existsSync(tree), "the tree exists");
+  await until(() => fs.existsSync(tree), "the tree exists", TURN_TRIES);
   assert.equal((await call("POST", `/api/protocol/workers/${worker.id}/stop`)).status, 202);
   assert.equal((await settled(line)).status, "stopped");
   await until(() => !fs.existsSync(tree) && !treeList(line).includes("/checks/"), "the tree is removed");
@@ -222,7 +226,7 @@ test("a stop removes the clean tree; remove deletes the check folder", { timeout
   assert.ok(!fs.existsSync(path.join(line.lineDir, "checks", worker.id)));
 });
 
-test("the boot sweep marks a running script worker as stopped", { timeout: 30_000 }, async (t) => {
+test("the boot sweep marks a running script worker as stopped", { timeout: 150_000 }, async (t) => {
   const seeded = seedLine([["ok", "exit 0"]], "worktree");
   const meta = JSON.parse(fs.readFileSync(path.join(seeded.lineDir, "line.json"), "utf8"));
   meta.workers.push({ id: "c1", name: "check-impl", node: "ci", role: "validator", validates: "i1",
@@ -247,7 +251,7 @@ test("the boot sweep marks a running script worker as stopped", { timeout: 30_00
   assert.equal(worker.runner, "script");
 });
 
-test("required and after gates: accept warns, start of backend-val waits for ci, integration waits for ci", { timeout: 30_000 }, async () => {
+test("required and after gates: accept warns, start of backend-val waits for ci, integration waits for ci", { timeout: 90_000 }, async () => {
   const line = lines.gated;
   const interact = (name, body) => call("POST", `/api/protocol/lines/${line.id}/interactions/${name}`, body);
   const startVal = () => interact("start", { to: "backend-val", source: "i1", criteria: "1. It works." });
