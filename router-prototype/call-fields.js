@@ -5,6 +5,7 @@
 
 const { isDeepStrictEqual } = require("node:util");
 const { placeholders } = require("./template");
+const { scopedGraph } = require("./graph-scope");
 const { checkValues, isRouterVariable, splitInstances, MAX_INSTANCES } = require("./fields");
 
 function has(obj, key) {
@@ -251,7 +252,8 @@ function checkLineValues(line, required, body) {
 // to: [{ node, fields: { field: { description, expected } } }] }] }. Only request-triggered
 // interactions with an edge from the start node count. The order follows the edges.
 // `fields` comes from requiredFields, the function the router enforces.
-function introspect(resolved, caller = resolved.start) {
+function introspect(graph, caller = graph.start, scope = null) {
+  const resolved = scopedGraph(graph, scope);
   const byName = new Map();
   for (const edge of resolved.edges || []) {
     if (edge.from !== caller) continue;
@@ -264,7 +266,7 @@ function introspect(resolved, caller = resolved.start) {
       const entry = byName.get(name);
       if (entry.to.some((t) => t.node === edge.to)) continue;
       const fields = {};
-      for (const [field, { decl }] of Object.entries(requiredFields(resolved, name, edge.to))) {
+      for (const [field, { decl }] of Object.entries(requiredFields(graph, name, edge.to))) {
         fields[field] = { description: decl.description, expected: describe(decl) };
       }
       entry.to.push({ node: edge.to, fields });

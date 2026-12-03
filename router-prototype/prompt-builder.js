@@ -10,6 +10,7 @@ const { introspect } = require("./call-fields");
 const { CHANGESET_LIMIT } = require("./changeset");
 const { pipelineCapabilities } = require("./line-graph");
 const { stageOf, maxRoundsOf } = require("./choreography");
+const { scopedGraph } = require("./graph-scope");
 
 function has(obj, key) {
   return obj !== null && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key);
@@ -203,7 +204,8 @@ const quoted = (ids) => {
 };
 
 // The nodes that `caller` starts with a request call that creates an instance.
-function startedNodes(resolved, caller) {
+function startedNodes(graph, caller, scope = null) {
+  const resolved = scopedGraph(graph, scope);
   const out = [];
   for (const edge of resolved.edges || []) {
     if (edge.from !== caller || out.includes(edge.to)) continue;
@@ -217,10 +219,11 @@ function startedNodes(resolved, caller) {
 }
 
 // The lines of the Chains section: one line for each chain head, one for each wait node.
-function chainLines(resolved, caller) {
+function chainLines(graph, caller, scope = null) {
+  const resolved = scopedGraph(graph, scope);
   const isWait = (id) => resolved.types[resolved.nodes[id].type].runner === "wait";
   const lines = [];
-  for (const head of startedNodes(resolved, caller)) {
+  for (const head of startedNodes(graph, caller, scope)) {
     const stage = stageOf(resolved, head);
     if (stage.length === 0 || isWait(head)) continue;
     const together = stage.length > 1 ? " at the same time" : "";
@@ -247,7 +250,8 @@ function chainLines(resolved, caller) {
 }
 
 // The gate rules of 'required' script nodes and of nodes with 'after'. Empty when no node has one.
-function gateLines(resolved) {
+function gateLines(graph, scope = null) {
+  const resolved = scopedGraph(graph, scope);
   const lines = [];
   for (const [id, node] of Object.entries(resolved.nodes)) {
     const type = has(resolved.types, node.type) ? resolved.types[node.type] : undefined;
@@ -276,4 +280,4 @@ function plannerRouterValues({ line, nodeId, port, workerCap, graph }) {
 }
 
 module.exports = { buildPrompt, buildPromptParts, workerRouterValues, validatorRouterValues, integrationRouterValues,
-  plannerRouterValues, protocolSection };
+  plannerRouterValues, protocolSection, gateLines, chainLines, startedNodes };
