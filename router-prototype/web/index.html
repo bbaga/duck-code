@@ -1446,9 +1446,6 @@ window.addEventListener("DOMContentLoaded", () => {
     input.setAttribute("aria-label", "Message prompt");
     const send = document.createElement("button");
     send.textContent = "Send";
-    const sendNow = document.createElement("button");
-    sendNow.textContent = "Send now";
-    sendNow.hidden = true;
     const activityEl = document.createElement("span");
     activityEl.className = "runActivity";
     activityEl.setAttribute("role", "status");
@@ -1459,7 +1456,7 @@ window.addEventListener("DOMContentLoaded", () => {
     const compactBtn = document.createElement("button");
     compactBtn.textContent = "Compact";
     compactBtn.hidden = true;
-    row.append(input, send, sendNow, activityEl, ctxMeter, compactBtn);
+    row.append(input, send, activityEl, ctxMeter, compactBtn);
     const queuePane = document.createElement("div");
     queuePane.className = "queuePane";
     queuePane.setAttribute("role", "region");
@@ -1482,7 +1479,7 @@ window.addEventListener("DOMContentLoaded", () => {
     linesEl.appendChild(card);
     setupLayoutResize({ lineId: line.id, card, plan, planBody, planDetails, planHandle, graph, graphDetails, graphHandle, transcriptWrap, chatHandle });
 
-    const st = { id: line.id, dot, banner, transcript, transcriptWrap, scrollBottomBtn, input, send, sendNow,
+    const st = { id: line.id, dot, banner, transcript, transcriptWrap, scrollBottomBtn, input, send,
       ctxMeter, compactBtn, plannerCtx: null, activityEl, plannerActivity: line.activity || null,
       queuePane, composerError,
       stamp: null, draft: createDraftOwner(), submitting: false, cancelling: new Set(), sendingNow: new Set(),
@@ -1559,7 +1556,6 @@ window.addEventListener("DOMContentLoaded", () => {
       } else {
         input.placeholder = "Type the initial prompt. Shift+Enter makes a new line.";
       }
-      sendNow.hidden = !(st.started && status === "running");
       renderGraph(st);
       updateListEntry(st);
       renderQueue(st);
@@ -1739,17 +1735,16 @@ window.addEventListener("DOMContentLoaded", () => {
       input.style.height = Math.min(input.scrollHeight, maxHeight) + "px";
       input.style.overflowY = input.scrollHeight > maxHeight ? "auto" : "hidden";
     };
-    const post = async (sendNow = false) => {
+    const post = async () => {
       const text = input.value.trim();
       if (!text || st.submitting) return;
       const ticket = st.draft.begin(text);
       st.submitting = true;
       send.disabled = true;
-      sendNow.disabled = true;
       try {
         const response = await fetch("/api/lines/" + st.id + "/prompts", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(sendNow ? { text, sendNow: true } : { text }),
+          body: JSON.stringify({ text }),
         });
         if (cards.get(st.id) !== st) return;
         if (!response.ok) {
@@ -1782,11 +1777,9 @@ window.addEventListener("DOMContentLoaded", () => {
       } finally {
         st.submitting = false;
         send.disabled = false;
-        sendNow.disabled = false;
       }
     };
-    send.addEventListener("click", () => post(false));
-    sendNow.addEventListener("click", () => post(true));
+    send.addEventListener("click", post);
     input.addEventListener("input", () => { st.draft.touch(); composerError.hidden = true; growInput(); });
     input.addEventListener("keydown", (e) => {
       const action = promptKeyAction(e);
