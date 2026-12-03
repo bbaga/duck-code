@@ -213,3 +213,66 @@ test("resolveWorkerOverrides reads only worker.overrides", () => {
   w.overrides = { harness: null, model: "pin", effort: null };
   assert.deepEqual(resolveWorkerOverrides(cfg, w, "implementor"), { ...cfg, model: "pin" });
 });
+
+// ---- settings of slot and fragment nodes, through the line route ----
+
+test("the pipeline route takes settings for a slot and an expanded node, and shows inherited", async () => {
+  const http = require("node:http");
+  const { parseFragment } = require("../repo-fragments");
+  const { expandFragmentSlots } = require("../line-graph");
+  const { loadNodeType, resolveTypes } = require("../node-types");
+  const rd = (p) => fs.readFileSync(p, "utf8");
+  const types = {};
+  for (const n of fs.readdirSync(path.join(__dirname, "..", "node-types"))) {
+    types[n] = loadNodeType(path.join(__dirname, "..", "node-types", n), rd);
+  }
+  const { loadInteraction } = require("../interactions");
+  const interactions = {};
+  for (const n of fs.readdirSync(path.join(__dirname, "..", "interactions"))) {
+    interactions[n] = loadInteraction(path.join(__dirname, "..", "interactions", n), rd, { builtIn: true });
+  }
+  const catalog = { types: resolveTypes(types), interactions };
+  const text = "name: f\nentry: [impl]\nnodes:\n  impl: { type: backend-implementor, inputs: { task: t } }\n"
+    + "  val: { type: backend-validator, checks: [impl] }\nedges:\n  - impl -> val: handoff\n  - val -> impl: rework\n"
+    + "  - val -> parent: report\n";
+  const { fragment, errors } = parseFragment(text, ".duck/pipeline.yaml", catalog, () => { throw new Error("no file"); });
+  assert.deepEqual(errors, []);
+  const g = JSON.parse(JSON.stringify(graph()));
+  g.nodes.slot = { type: "repo-fragment", checks: ["backend-impl"] };
+  g.types["repo-fragment"] = catalog.types["repo-fragment"];
+  const item = line({});
+  item.graph = expandFragmentSlots(g, { app: { fragments: [fragment] } }, catalog);
+  const val = "slot--app--f--val";
+  assert.ok(item.graph.nodes[val]);
+  server.lines.set(item.id, item);
+  const srv = http.createServer(server.requestHandler);
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const put = async (nodeSettings) => {
+    const res = await fetch(`http://127.0.0.1:${srv.address().port}/api/lines/${item.id}/pipeline`, {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ nodeSettings }) });
+    return { status: res.status, body: await res.json() };
+  };
+  try {
+    assert.equal((await put({ slot: { effort: "low", maxContext: 50000 } })).status, 200);
+    assert.deepEqual(item.nodeSettings.slot, { effort: "low", maxContext: 50000 });
+    assert.equal((await put({ [val]: { effort: "high" } })).status, 200);
+    assert.deepEqual(item.nodeSettings[val], { effort: "high" });
+    const bad = await put({ [val]: { maxContext: 50000 } });
+    assert.equal(bad.status, 400);
+    assert.match(bad.body.error, /maxContext is not supported/);
+    assert.equal((await put({ [val]: { effort: "extreme" } })).status, 400);
+    assert.equal((await put({ "slot--app--f--nope": { effort: "low" } })).status, 400);
+    // A new expansion keeps the ids, so the stored value stays valid.
+    item.graph = expandFragmentSlots(item.graph, { app: { fragments: [fragment] } }, catalog);
+    assert.ok(item.graph.nodes[val]);
+    assert.deepEqual(item.nodeSettings[val], { effort: "high" });
+    const { nodeSettingsFields } = require("../line-graph");
+    const effective = nodeSettingsFields(item, {}).effectiveNodeSettings;
+    assert.equal(effective[val].effort, "high");
+    assert.equal(effective["slot--app--f--impl"].inherited.effort, "default");
+    assert.equal(effective["slot--app--f--impl"].inherited.model, "default");
+  } finally {
+    srv.close();
+    server.lines.delete(item.id);
+  }
+});
