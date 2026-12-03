@@ -1,0 +1,12 @@
+name: root-checks
+description: A script check for every change set of the repository.
+entry: [lint]
+nodes:
+  lint:
+    type: script-check
+    checks: [parent]
+    required: true
+    scripts:
+      - { name: lint, run: npm run lint }
+edges:
+  - lint -> parent: report

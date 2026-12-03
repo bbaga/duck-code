@@ -1,0 +1,13 @@
+name: web-docs
+description: Docs update and review for the web app.
+defaults:
+  prompt: "You work on the web app only. Keep each change small."
+entry: [docs]
+nodes:
+  docs: { type: frontend-implementor, inputs: { task: "Update apps/web/docs for each changed page. Commit the change." } }
+  docs-check: { type: frontend-validator, checks: [docs], maxRounds: 2, inputs: { criteria: "Check that apps/web/docs describes every changed page." } }
+edges:
+  - docs -> docs-check: handoff
+  - docs-check -> docs: rework
+  - docs-check -> parent: report
+  - docs -> parent: report
