@@ -18,6 +18,8 @@ const STUBS = "window.mermaid = { initialize() {}, run() { return Promise.resolv
   + " if (window.__mode === 'net') return Promise.reject(new TypeError('Failed to fetch'));"
   + " if (window.__mode === '500') return Promise.resolve(new Response(JSON.stringify({ error: 'Queue is broken' }), { status: 500 }));"
   + " if (window.__mode === '409') return Promise.resolve(new Response(JSON.stringify({ error: 'Run is stopping' }), { status: 409 }));"
+  + " if (window.__mode === 'sendnow202' && JSON.parse(opts.body).sendNow === true)"
+  + "   return Promise.resolve(new Response(JSON.stringify({ queued: true, position: 1, stopped: true, runId: 'test-run' }), { status: 202 }));"
   + " if (window.__mode === 'hang') return new Promise((r) => { window.__release = () => r(new Response('{}', { status: 202 })); });"
   + " return __f.call(window, url, opts); };"
   + "window.__emit = (type, data) => window.__es.dispatchEvent(new MessageEvent('dashboard',"
@@ -139,6 +141,9 @@ test("the composer Send now button appears only while the planner runs", async (
 test("Send now posts { text, sendNow: true } and clears the draft", async (t) => {
   await withPage(t, async (page) => {
     await state(page, "running");
+    // The merged backend refuses sendNow on an idle line (409). Stub the POST
+    // so this test checks only the request body and the draft clearing.
+    await page.evaluate("window.__mode = 'sendnow202'");
     await type(page, "jump the queue");
     await page.evaluate(`${SEND_NOW}.click()`);
     await page.waitFor(`${BOX}.value === ''`);
