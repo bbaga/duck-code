@@ -1,0 +1,13 @@
+name: api-coordinated
+description: A fragment planner coordinates the API work.
+entry: [lead]
+nodes:
+  lead: { type: planner, inputs: { task: "Plan the API docs work for the change set. Conclude with PASS when the docs are complete." } }
+  impl: { type: backend-implementor }
+  val: { type: backend-validator, checks: [impl] }
+edges:
+  - lead -> impl: start, feedback, accept
+  - impl -> lead: report
+  - lead -> val: start
+  - val -> lead: report
+  - lead -> parent: conclude

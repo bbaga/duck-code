@@ -1,0 +1,16 @@
+name: fragments-example
+description: A planner, a backend implementor and a slot node for repository fragments.
+start: planner
+
+nodes:
+  planner:      { type: planner }
+  backend-impl: { type: backend-implementor }
+  fragments:    { type: repo-fragment, checks: [backend-impl], model: sonnet }
+
+edges:
+  - planner -> backend-impl: start, feedback, accept
+  - backend-impl -> planner: report
+  - backend-impl -> fragments: handoff
+  - fragments.pass -> planner: report
+  - fragments.fail -> planner: report
+  - fragments.fail -> backend-impl: rework

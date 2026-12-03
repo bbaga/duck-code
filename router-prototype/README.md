@@ -244,6 +244,8 @@ run settings `harness`, `model`, `effort`, `timeLimit`, `maxContext`, plus
 
 ### Repository fragments
 
+A how-to guide with example files is in [docs/repository-fragments.md](docs/repository-fragments.md).
+
 A repository can hold pipeline fragments: files named `.duck/pipeline.yaml`, at
 the root or in any folder. The folder of the `.duck` folder is the scope of the
 fragment. The router reads only these files from a repository. A fragment adds
