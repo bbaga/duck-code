@@ -16,12 +16,14 @@ function has(obj, key) {
 }
 
 // The complete-triggered interactions on the edges that leave `nodeId`:
-// [{ name, interaction, to }].
-function completeInteractions(graph, nodeId) {
+// [{ name, interaction, to }]. With `outcome`, a port edge counts only when its
+// port matches: "pass" matches the outcome "pass", "fail" matches every other outcome.
+function completeInteractions(graph, nodeId, outcome) {
   if (!graph || !graph.edges || !graph.interactions || typeof nodeId !== "string") return [];
   const out = [];
   for (const edge of graph.edges) {
     if (!edge || edge.from !== nodeId) continue;
+    if (outcome !== undefined && edge.port !== undefined && (edge.port === "pass") !== (outcome === "pass")) continue;
     for (const name of edge.interactions || []) {
       const interaction = has(graph.interactions, name) ? graph.interactions[name] : null;
       if (interaction && interaction.trigger === "complete") {

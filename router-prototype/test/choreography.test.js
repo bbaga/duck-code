@@ -155,3 +155,17 @@ test("the text builders write the exact headers", () => {
   assert.equal(reworkLimitText({ sender: "impl", headName: "t1", rounds: 3 }),
     "REWORK LIMIT REACHED - the checkers after 'impl' rejected 't1' 3 times. The router stopped the automatic rework.");
 });
+
+// ---- port edges ----
+
+const SLOT = CHAIN.replace("nodes:\n", "nodes:\n  repo-checks: { type: repo-fragment, checks: [impl] }\n")
+  + "  - planner -> repo-checks: start\n  - repo-checks.pass -> planner: report\n  - repo-checks.fail -> impl: rework\n";
+const slotGraph = resolve(SLOT);
+
+test("a slot node: outcome pass takes the .pass edge only", () => {
+  assert.deepEqual(brief(route(slotGraph, "repo-checks", "pass")), [["report", "planner"]]);
+});
+
+test("a slot node: outcome reject takes the .fail edge only", () => {
+  assert.deepEqual(brief(route(slotGraph, "repo-checks", "reject")), [["rework", "impl"]]);
+});

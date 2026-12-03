@@ -12,7 +12,7 @@ const ENUMS = {
   session: ["resume", "fresh"],
   workspace: ["coordinator", "own-worktree", "source", "integration", "none"],
   outcome: ["none", "verdict"],
-  runner: ["agent", "script", "wait"],
+  runner: ["agent", "script", "fragment", "wait"],
 };
 const REQUIRES = ["accepted-work"];
 
@@ -155,14 +155,15 @@ function resolveTypes(types) {
     if (out.coordinator === undefined) out.coordinator = false;
     if (out.requires === undefined) out.requires = [];
     if (out.runner === undefined) out.runner = "agent";
-    if (out.runner === "script") {
+    // Runners without an agent run in the source workspace and give a verdict.
+    if (out.runner === "script" || out.runner === "fragment") {
       const wrong = [];
       if (out.session !== "fresh") wrong.push("session: fresh");
       if (out.workspace !== "source") wrong.push("workspace: source");
       if (out.outcome !== "verdict") wrong.push("outcome: verdict");
       if (out.coordinator !== false) wrong.push("coordinator: false");
       if (wrong.length) {
-        throw new NodeTypeError(own.file, 2, `runner: script needs ${wrong.join(", ")}`);
+        throw new NodeTypeError(own.file, 2, `runner: ${out.runner} needs ${wrong.join(", ")}`);
       }
     }
     if (out.runner === "wait") {
