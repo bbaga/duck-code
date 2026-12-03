@@ -24,6 +24,30 @@ edges:
   - docs-check -> docs: rework
   - docs-check -> parent: report
 `;
+// The entry checkers: a script check (pass and fail) and a validator. Each has its own scope.
+const scriptFragment = (name, run) => `name: ${name}
+entry: [lint]
+nodes:
+  lint: { type: script-check, checks: [parent], required: true, scripts: [ { name: ok, run: "${run}", cwd: . } ] }
+edges:
+  - lint -> parent: report
+`;
+const VALIDATOR_FRAGMENT = `name: valcheck
+entry: [review]
+nodes:
+  review: { type: backend-validator, checks: [parent], inputs: { criteria: "The change must be correct." } }
+edges:
+  - review -> parent: report
+`;
+// The nested case: a fragment with a nested slot as its entry, and a fragment that the nested slot expands.
+const OUTER_FRAGMENT = `name: outer
+entry: [sub]
+nodes:
+  sub: { type: repo-fragment, checks: [parent] }
+edges:
+  - sub -> parent: report
+`;
+const INNER_FRAGMENT = scriptFragment("inner", "true");
 const PIPELINE = `name: fragtest
 description: A planner, an implementor and a fragment slot.
 start: planner
@@ -53,7 +77,7 @@ printf '{"type":"assistant","session_id":"fake-%s","message":{"id":"m1","type":"
 printf '{"type":"result","subtype":"success","session_id":"fake-%s","is_error":false,"result":"%s"}\\n' "$$" "$text"
 `;
 
-let root, linesDir, home, bin, src, router, verdictFile;
+let root, linesDir, home, bin, src, nestedSrc, router, verdictFile;
 const lines = {};
 
 const start = async () => {
@@ -105,8 +129,8 @@ async function stateOf(line) {
 }
 
 // Makes a line with the API. The seed adds the source implementor "impl" with a real worktree and one commit.
-async function makeLine(name, changedFile) {
-  const created = await call("POST", "/api/lines", { name, pipelineName: "fragtest", repos: [{ name: "app", url: src }] });
+async function makeLine(name, changedFile, url = src) {
+  const created = await call("POST", "/api/lines", { name, pipelineName: "fragtest", repos: [{ name: "app", url }] });
   assert.equal(created.status, 201, JSON.stringify(created.body));
   const line = { id: created.body.id, dir: path.join(linesDir, created.body.id), changedFile };
   line.clone = path.join(line.dir, "repos", "app");
@@ -153,14 +177,31 @@ test.before(async () => {
   git(src, "init", "-q", "-b", "main");
   fs.writeFileSync(path.join(src, "svc", ".duck", "pipeline.yaml"), FRAGMENT);
   fs.writeFileSync(path.join(src, "a.txt"), "a");
+  for (const [scope, text] of [["chk", scriptFragment("scriptpass", "true")], ["chkf", scriptFragment("scriptfail", "false")],
+    ["val", VALIDATOR_FRAGMENT]]) {
+    fs.mkdirSync(path.join(src, scope, ".duck"), { recursive: true });
+    fs.writeFileSync(path.join(src, scope, ".duck", "pipeline.yaml"), text);
+  }
   git(src, "add", ".");
   git(src, "commit", "-qm", "init");
+  nestedSrc = path.join(root, "nested-src");
+  for (const [scope, text] of [["", OUTER_FRAGMENT], ["apps/web", INNER_FRAGMENT]]) {
+    fs.mkdirSync(path.join(nestedSrc, scope, ".duck"), { recursive: true });
+    fs.writeFileSync(path.join(nestedSrc, scope, ".duck", "pipeline.yaml"), text);
+  }
+  git(nestedSrc, "init", "-q", "-b", "main");
+  fs.writeFileSync(path.join(nestedSrc, "a.txt"), "a");
+  git(nestedSrc, "add", ".");
+  git(nestedSrc, "commit", "-qm", "init");
   setVerdict("PASS");
   // Lines load at boot: make them with a first router, seed them, then start the router for the cases.
   await start();
   const names = { pass: "svc/a.txt", fail: "svc/b.txt", outside: "other.txt", restart: "svc/c.txt",
     stop: "svc/d.txt", state: "svc/e.txt" };
   for (const [key, file] of Object.entries(names)) lines[key] = await makeLine(key, file);
+  const entryNames = { scriptPass: "chk/a.txt", scriptFail: "chkf/a.txt", validator: "val/a.txt" };
+  for (const [key, file] of Object.entries(entryNames)) lines[key] = await makeLine(key, file);
+  lines.nested = await makeLine("nested", "apps/web/a.js", nestedSrc);
   await stopRouter(router);
   for (const line of Object.values(lines)) seedSource(line);
   await start();
@@ -261,4 +302,52 @@ test("the dashboard state shows the fragments of the run and the fields of the m
   const plain = state.workers.find((w) => w.id === "i1");
   assert.equal(plain.fragmentRun, undefined);
   assert.equal((await call("POST", `/api/protocol/workers/${run.id}/stop`)).status, 202);
+});
+
+// The dashboard state of the run: no fragment is "running", and no member report reached the line planner queue.
+async function assertEntryEnded(line, suffix, verdict) {
+  const reports = await until(() => { const r = reportsOf(line); return r.length ? r : null; }, "the slot report");
+  await wait(300);
+  assert.equal(requestsOf(line).length, 1, "one request: no member report reaches the planner");
+  assert.equal(reports.length, 1);
+  assert.match(reports[0], /FRAGMENT REPORT/);
+  assert.match(reports[0], new RegExp(`VERDICT: ${verdict}`));
+  const state = await stateOf(line);
+  const run = state.workers.find((w) => w.runner === "fragment" && w.node === "repo-checks");
+  assert.equal(run.verdict, suffix);
+  assert.ok(run.fragments.length >= 1);
+  for (const fragment of run.fragments) assert.notEqual(fragment.status, "running");
+  return run;
+}
+
+test("script-check entry PASS: the report reaches the run and the fragment ends", { timeout: 60_000 }, async () => {
+  const line = lines.scriptPass;
+  assert.equal((await startSlot(line)).status, 201);
+  const run = await assertEntryEnded(line, "pass", "PASS");
+  assert.equal(run.fragments[0].status, "pass");
+});
+
+test("script-check entry FAIL: the report reaches the run and the fragment fails", { timeout: 60_000 }, async () => {
+  const line = lines.scriptFail;
+  assert.equal((await startSlot(line)).status, 201);
+  const run = await assertEntryEnded(line, "fail", "FAIL");
+  assert.equal(run.fragments[0].status, "fail");
+});
+
+test("validator entry that checks the parent: PASS reaches the run", { timeout: 60_000 }, async () => {
+  const line = lines.validator;
+  setVerdict("PASS");
+  assert.equal((await startSlot(line)).status, 201);
+  const run = await assertEntryEnded(line, "pass", "PASS");
+  assert.equal(run.fragments[0].status, "pass");
+});
+
+test("nested slot entry: the nested run result reaches the parent run", { timeout: 60_000 }, async () => {
+  const line = lines.nested;
+  assert.equal((await startSlot(line)).status, 201);
+  const run = await assertEntryEnded(line, "pass", "PASS");
+  assert.equal(run.fragments[0].status, "pass");
+  const runs = readLine(line).workers.filter((w) => w.runner === "fragment");
+  assert.equal(runs.length, 2, "the parent run and the nested run");
+  for (const each of runs) assert.equal(each.status, "completed");
 });
