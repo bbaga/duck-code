@@ -171,3 +171,47 @@ test("a caller value that is not a declared field is rejected", () => {
 test("unknown node throws", () => {
   assert.throws(() => buildPrompt(tiny(), "zz", {}, {}), /unknown node/);
 });
+
+const { repoFragmentsSection } = require("../prompt-builder");
+
+test("repoFragmentsSection: text with a slot node, a problem line and a short commit", () => {
+  const graph = { nodes: { slot: { type: "repo-fragment" }, lead: { type: "planner" } },
+    types: { "repo-fragment": { runner: "fragment" }, planner: {} } };
+  const repoFragments = { app: { commit: "0123456789abcdef", detectedAt: "now", problems: [
+    { rule: "F1", file: "tools/.duck/pipeline.yaml", message: "bad" }],
+  fragments: [{ name: "web", file: ".duck/pipeline.yaml", scope: "", entry: ["a"], nodes: { a: { type: "backend-implementor" } } }] } };
+  const text = repoFragmentsSection(graph, repoFragments);
+  assert.equal(text, [
+    "## Repository fragments",
+    "Node 'slot' runs these fragments on each change set that touches their scope:",
+    "Repository 'app' at commit 0123456789ab:",
+    "- web (.duck/pipeline.yaml, scope 'whole repo'): entry a; nodes a:backend-implementor",
+    "Ignored (invalid): tools/.duck/pipeline.yaml: F1 bad"].join("\n"));
+});
+
+test("repoFragmentsSection: text without a slot node, and one line for each slot", () => {
+  const snap = { commit: "abc", detectedAt: "now", fragments: [], problems: [{ rule: "F1", file: "x", message: "m" }] };
+  const none = repoFragmentsSection({ nodes: { lead: { type: "planner" } }, types: { planner: {} } }, { app: snap });
+  assert.match(none, /^## Repository fragments\nDetected, not used \(the pipeline has no repo-fragment node\):\nRepository 'app' at commit abc:\n/);
+  const two = repoFragmentsSection({ nodes: { s1: { type: "slot" }, s2: { type: "slot" } },
+    types: { slot: { runner: "fragment" } } }, { app: snap });
+  assert.equal(two.split("\n").filter((l) => l.startsWith("Node '")).length, 2);
+});
+
+test("repoFragmentsSection: empty text when nothing is detected", () => {
+  const graph = { nodes: {}, types: {} };
+  assert.equal(repoFragmentsSection(graph, {}), "");
+  assert.equal(repoFragmentsSection(graph, undefined), "");
+  assert.equal(repoFragmentsSection(graph, { app: { commit: "abc", detectedAt: "now", fragments: [], problems: [] } }), "");
+});
+
+test("the planner prompt of a line without fragments does not change", () => {
+  const graph = loadBuiltinPipeline("default", fs, root);
+  const build = (line) => buildPrompt(graph, graph.start,
+    plannerRouterValues({ line, nodeId: graph.start, port: PORT, workerCap: WORKER_CAP, graph }), { task: "Build it." });
+  const line = { id: "l1", name: "Line", workdir: "/tmp/l1", repos: new Map() };
+  const base = build(line);
+  assert.equal(build({ ...line, repoFragments: {} }), base);
+  const snap = { commit: "abc", detectedAt: "now", fragments: [], problems: [{ rule: "F1", file: "x", message: "m" }] };
+  assert.ok(build({ ...line, repoFragments: { app: snap } }).includes("## Repository fragments"));
+});

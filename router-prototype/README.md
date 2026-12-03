@@ -242,6 +242,28 @@ run settings `harness`, `model`, `effort`, `timeLimit`, `maxContext`, plus
 - A pipeline name is 1 to 60 characters of `a-z`, `0-9` and `-`, and starts
   with a letter or digit (`^[a-z0-9][a-z0-9-]{0,59}$`).
 
+### Repository fragments
+
+A repository can hold pipeline fragments: files named `.duck/pipeline.yaml`, at
+the root or in any folder. The folder of the `.duck` folder is the scope of the
+fragment.
+
+- The router detects the fragments one time for each repository of a line. It
+  does this when the repository is registered, or at start for an old line
+  that has no snapshot. It reads the files at `HEAD` of the clone.
+- The result is a frozen snapshot: `line.repoFragments[<repo>]` in `line.json`
+  (`commit`, `detectedAt`, `fragments`, `problems`). The router never detects
+  again for a repository that has a snapshot. An invalid file is a problem
+  (`rule`, `file`, `message`), not an error. If detection fails, the snapshot
+  has no commit and one problem with rule `F0`.
+- The fragments are expanded into the graph of the line below each
+  `repo-fragment` slot node. The planner prompt lists the fragments.
+- `GET /api/protocol/lines/:id/fragments` answers `{ used, repos, groups }`.
+  `used` is true when the pipeline has a slot node. The repos routes add
+  `fragments` (`commit`, `fragments`, `problems`) to each repo item.
+- A call to an interaction that names an expanded node, or an instance of one,
+  answers 400: use the slot node.
+
 ### Node type: `NODE.md`
 
 A node type is a folder with a `NODE.md`: YAML frontmatter, then the prompt

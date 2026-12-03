@@ -437,6 +437,8 @@ function normalizeLine(meta, resolvedDefault, opts = {}) {
     out.nodeSettings = {};
   }
   if (!out.nodeSettings || typeof out.nodeSettings !== "object") out.nodeSettings = {};
+  const stored = out.repoFragments;
+  out.repoFragments = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
   const graph = out.graph;
   const nodes = (graph && graph.nodes) || {};
   if (!Array.isArray(out.workers)) out.workers = [];
