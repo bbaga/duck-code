@@ -585,3 +585,62 @@ test("R20: an unknown port in a model object is reported", () => {
   p.edges[4].port = "maybe";
   assert.match(messages(p, "R20").join("\n"), /the port must be one of: pass, fail/);
 });
+
+// ---- R21 and opts.fragment ----
+
+types["fragment-parent"] = mk("resume", "coordinator", "none", { coordinator: true, chain: ["planner", "fragment-parent"] });
+types.planner.chain = ["planner"];
+interactions.conclude = { name: "conclude", effect: "deliver", trigger: "request", target: "starter", fields: {}, body: "" };
+const checkFragment = (p) => checkPipeline(p, types, interactions, { fragment: true });
+
+const FRAGMENT = `
+name: frag
+start: parent
+nodes:
+  parent: { type: fragment-parent }
+  lead:   { type: planner }
+  impl:   { type: backend-implementor }
+edges:
+  - parent -> lead: start
+  - lead -> impl: start, feedback, accept
+  - impl -> lead: report
+  - lead -> parent: conclude
+`;
+
+test("opts.fragment: a fragment with the node parent and one planner has no errors", () => {
+  assert.deepEqual(checkFragment(parse(FRAGMENT)), []);
+});
+
+test("opts.fragment: R17 allows the node parent and one other planner, not two", () => {
+  const two = parse(FRAGMENT.replace("  impl:", "  lead2:  { type: planner }\n  impl:"));
+  assert.match(checkFragment(two).filter((e) => e.rule === "R17").map((e) => e.message).join("\n"), /node 'lead2'/);
+});
+
+test("opts.fragment: R5 allows a request from the planner; without the option it does not", () => {
+  const p = parse(FRAGMENT);
+  assert.deepEqual(checkFragment(p).filter((e) => e.rule === "R5"), []);
+  assert.match(check(p).filter((e) => e.rule === "R5").map((e) => e.message).join("\n"), /edge lead -> impl/);
+});
+
+test("opts.fragment: R5 refuses a request from a node that is not the planner or parent", () => {
+  const p = parse(FRAGMENT.replace("  - lead -> parent: conclude", "  - lead -> parent: conclude\n  - impl -> parent: feedback"));
+  assert.match(checkFragment(p).filter((e) => e.rule === "R5").map((e) => e.message).join("\n"), /edge impl -> parent/);
+});
+
+test("R21: a normal pipeline cannot use the type, the id or an edge of parent", () => {
+  const p = parse(DEFAULT.replace("  integration:   { type: integration-validator }", "  integration:   { type: integration-validator }\n  gate:          { type: fragment-parent }"));
+  assert.match(messages(p, "R21").join("\n"), /node 'gate': the type 'fragment-parent' is internal/);
+  const named = parse(DEFAULT.replace("  integration:   { type: integration-validator }", "  integration:   { type: integration-validator }\n  parent:        { type: backend-implementor }"));
+  assert.match(messages(named, "R21").join("\n"), /the id 'parent' is reserved/);
+  assert.match(messages(parse(FRAGMENT), "R21").join("\n"), /edge parent -> lead/);
+});
+
+test("R21: the built-in pipelines have no R21 error", () => {
+  assert.deepEqual(messages(parse(DEFAULT), "R21"), []);
+});
+
+test("R21: a normal pipeline cannot use the interaction conclude", () => {
+  const p = parse(DEFAULT.replace("- planner -> integration: start", "- planner -> integration: start, conclude"));
+  assert.match(messages(p, "R21").join("\n"), /edge 'planner -> integration': the interaction 'conclude' is allowed only in a repository fragment/);
+  assert.deepEqual(checkFragment(parse(FRAGMENT)).filter((e) => e.rule === "R21"), []);
+});

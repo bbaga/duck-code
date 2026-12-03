@@ -9,7 +9,7 @@
 const { isDeepStrictEqual } = require("node:util");
 const YAML = require("yaml");
 const { PORTS, NODE_KEYS, SETTING_KEYS, ID_RE, CHECKOUTS, MAX_ROUNDS_LIMIT, SCRIPT_KEYS } = require("./pipelines");
-const { loadNodeType, resolveTypes } = require("./node-types");
+const { loadNodeType, resolveTypes, HIDDEN_NODE_TYPES } = require("./node-types");
 const { loadInteraction } = require("./interactions");
 
 const KNOWN_TOP_KEYS = ["name", "description", "start", "defaults", "nodes", "edges"];
@@ -289,7 +289,7 @@ function paletteFromCatalog(catalog) {
   const nodeTypes = [];
   for (const name of Object.keys(loaded)) {
     const t = resolveOne(loaded, name);
-    if (!t) continue;
+    if (!t || HIDDEN_NODE_TYPES.includes(name)) continue;
     nodeTypes.push({
       name, description: t.description, layer: cat.types[name].layer || null,
       extends: t.extends === undefined ? null : t.extends,

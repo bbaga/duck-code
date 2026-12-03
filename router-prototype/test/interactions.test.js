@@ -194,3 +194,13 @@ test("effect create with trigger complete stays legal in the loader", () => {
   const i = load(doc({ effect: "create", trigger: "complete", target: "new", fields: null, body: "" }));
   assert.equal(i.effect, "create");
 });
+
+test("the built-in interaction conclude loads", () => {
+  const dir = require("node:path").join(__dirname, "..", "interactions", "conclude");
+  const i = loadInteraction(dir, (p) => require("node:fs").readFileSync(p, "utf8"));
+  assert.equal(i.name, "conclude");
+  assert.deepEqual([i.effect, i.trigger, i.target], ["deliver", "request", "starter"]);
+  assert.deepEqual(Object.keys(i.fields), ["verdict", "summary"]);
+  assert.equal(i.fields.verdict.pattern, "^(pass|fail)$");
+  assert.equal(i.fields.summary.type, "text");
+});
