@@ -1510,3 +1510,17 @@ test("T9 member states and settings rows of fragment nodes", () => {
   assert.deepEqual(pipelineUiModule.inheritedTags({ inherited: "parent" }), ["parent"]);
   assert.deepEqual(pipelineUiModule.inheritedTags({ inherited: { model: "fragment" } }), ["model: fragment"]);
 });
+
+test("buildGraphLanes: a fragment member stands one column after its run, in rows beside it", () => {
+  const graph = { nodes: { impl: {}, slot: {}, "slot--app--f--size": {}, "slot--app--f--ui": {} },
+    columns: { impl: 1, slot: 2 } };
+  const run = (id) => ({ id, node: "slot", runner: "fragment", validates: "i1" });
+  const member = (id, node, startedBy) => ({ id, node, validates: "i1", startedBy, fragmentRun: startedBy });
+  const workers = [{ id: "i1", node: "impl" },
+    run("r1"), member("s1", "slot--app--f--size", "r1"), member("u1", "slot--app--f--ui", "r1"),
+    run("r2"), member("s2", "slot--app--f--size", "r2"),
+    member("orphan", "slot--app--f--size", "gone")];
+  const r = pipelineUiModule.buildGraphLanes(workers, false, graph);
+  assert.deepEqual(placement(r), [["i1", 1, 0], ["r1", 2, 0], ["s1", 3, 0], ["u1", 3, 1], ["r2", 2, 2], ["s2", 3, 2]]);
+  assert.deepEqual(r.unplaced.map((e) => e.worker.id), ["orphan"]);
+});

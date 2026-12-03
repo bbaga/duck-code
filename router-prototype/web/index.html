@@ -824,7 +824,7 @@ window.addEventListener("DOMContentLoaded", () => {
   function graphSignature(st) {
     const fields = ["id", "name", "role", "kind", "status", "state", "verdict", "validates", "persona", "harness",
       "model", "effort", "attention", "needsAttention", "humanIntervention", "error", "hasError", "lastError", "merged",
-      "node", "runner", "afterChecks", "checkResults", "members"];
+      "node", "runner", "afterChecks", "checkResults", "members", "startedBy"];
     const workers = [...st.workers.values()];
     return JSON.stringify([
       workers.map((w) => fields.map((f) => w[f])),
@@ -935,7 +935,8 @@ window.addEventListener("DOMContentLoaded", () => {
     };
     // The incoming edges of an instance: from its on-screen "after" checks, else from its
     // choreography sources (member validators of a wait, the wait of an integration), else
-    // from its source (validates), else from the planner.
+    // from its starter (the fragment run of a member), else from its source (validates), else
+    // from the planner.
     const workerList = [...st.workers.values()];
     const visible = (ids) => ids.filter((id) => place.has(id));
     const sourcesOf = (w) => {
@@ -943,6 +944,8 @@ window.addEventListener("DOMContentLoaded", () => {
       if (afters.length) return afters;
       const chained = visible(choreographySourceIds(w, workerList, st.pipeGraph));
       if (chained.length) return chained;
+      const starter = visible(w.startedBy ? [w.startedBy] : []);
+      if (starter.length) return starter;
       return visible([w.validates]);
     };
 
