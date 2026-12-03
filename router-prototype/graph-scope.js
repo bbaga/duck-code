@@ -26,4 +26,13 @@ function scopedGraph(graph, scope = null) {
   return { ...graph, nodes: keptNodes, edges: edges.filter((e) => scopeOfEdge(e) === scope) };
 }
 
-module.exports = { scopedGraph, scopeOfNode };
+// The defaults prompt of a node of a graph. A node of a fragment uses the defaults prompt of its own
+// fragment group (none when the fragment has none), never the one of the line. Any other node uses
+// the defaults prompt of the line pipeline.
+function defaultsPromptOf(graph, node) {
+  if (!node || !node.fragment) return graph.defaults && graph.defaults.prompt;
+  const group = (graph.fragmentGroups || []).find((g) => g.scope === node.fragment.scope);
+  return group ? group.defaultsPrompt : undefined;
+}
+
+module.exports = { scopedGraph, scopeOfNode, defaultsPromptOf };
