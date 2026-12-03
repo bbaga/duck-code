@@ -9,6 +9,7 @@ const {
   restorePlannerRequests,
   queuedUserPromptProjection,
   cancelQueuedUserPrompt,
+  promoteQueuedUserPrompt,
 } = require("../planner-request");
 
 test("active and queued identical user prompts survive repeated restore with IDs", () => {
@@ -45,6 +46,27 @@ test("cancellation removes only the matching waiting user request", () => {
   assert.equal(cancelQueuedUserPrompt(line, internal.id).status, "internal");
   line.activePlannerRequest = first;
   assert.equal(cancelQueuedUserPrompt(line, first.id).status, "active");
+});
+
+test("promotion moves a queued user request to the front and reports the old index", () => {
+  const first = plannerRequest("wrapped one", null, "same");
+  const internal = plannerRequest("internal");
+  const middle = plannerRequest("wrapped two", null, "same");
+  const line = { queue: [first, internal, middle], activePlannerRequest: null };
+  const result = promoteQueuedUserPrompt(line, middle.id);
+  assert.equal(result.status, "promoted");
+  assert.equal(result.index, 2);
+  assert.deepEqual(line.queue.map((request) => request.id), [middle.id, first.id, internal.id]);
+});
+
+test("promotion of an unknown, internal, or active request does not change the queue", () => {
+  const first = plannerRequest("wrapped one", null, "same");
+  const internal = plannerRequest("internal");
+  const line = { queue: [first, internal], activePlannerRequest: first };
+  assert.deepEqual(promoteQueuedUserPrompt(line, "missing"), { status: "unknown" });
+  assert.deepEqual(promoteQueuedUserPrompt(line, internal.id), { status: "internal" });
+  assert.deepEqual(promoteQueuedUserPrompt(line, first.id), { status: "active" });
+  assert.deepEqual(line.queue.map((request) => request.id), [first.id, internal.id]);
 });
 
 test("duplicate user text gets distinct IDs and safe projection hides internal requests", () => {
@@ -127,6 +149,24 @@ test("failed or throwing save rolls back queue and notice list", () => {
     assert.equal(line.queue.length, 0);
     assert.deepEqual(line.knownNoticeIds, []);
   }
+});
+
+test("front option inserts the request at queue index 0", () => {
+  const line = newLine();
+  enqueuePlannerRequest(line, plannerRequest("a"), okSave);
+  enqueuePlannerRequest(line, plannerRequest("b"), okSave);
+  const r = enqueuePlannerRequest(line, plannerRequest("urgent"), okSave, { front: true });
+  assert.deepEqual(r, { ok: true, duplicate: false });
+  assert.deepEqual(line.queue.map((request) => request.text), ["urgent", "a", "b"]);
+});
+
+test("front option rolls back from index 0 on a failed save", () => {
+  const line = newLine();
+  enqueuePlannerRequest(line, plannerRequest("a", "n1"), okSave);
+  const r = enqueuePlannerRequest(line, plannerRequest("urgent", "n2"), () => false, { front: true });
+  assert.deepEqual(r, { ok: false, reason: "save-failed" });
+  assert.deepEqual(line.queue.map((request) => request.text), ["a"]);
+  assert.deepEqual(line.knownNoticeIds, ["n1"]);
 });
 
 test("deleted line and invalid request are rejected", () => {

@@ -93,6 +93,22 @@ function cancelQueuedUserPrompt(line, requestId) {
   return { status: "cancellable", request, index };
 }
 
+// Move a queued user request to the front of the queue for a send-now
+// delivery. The returned index is the old position, for a rollback.
+function promoteQueuedUserPrompt(line, requestId) {
+  if (!line || typeof requestId !== "string" || !requestId) return { status: "unknown" };
+  if (line.activePlannerRequest && line.activePlannerRequest.id === requestId) {
+    return { status: "active" };
+  }
+  const queue = Array.isArray(line.queue) ? line.queue : [];
+  const index = queue.findIndex((request) => request && request.id === requestId);
+  if (index < 0) return { status: "unknown" };
+  if (queue[index].fromUser !== true) return { status: "internal" };
+  const [request] = queue.splice(index, 1);
+  queue.unshift(request);
+  return { status: "promoted", request, index };
+}
+
 function queuedUserPromptProjection(requests) {
   let position = 0;
   return (Array.isArray(requests) ? requests : []).reduce((rows, request) => {
@@ -128,8 +144,9 @@ function writeFileDurable(file, data, fsImpl = fs) {
 }
 
 // Queue a request. `save(line)` must return true only after a durable save.
+// `options.front` inserts the request at queue index 0 instead of pushing it.
 // Returns { ok, duplicate } or { ok: false, reason }.
-function enqueuePlannerRequest(line, request, save) {
+function enqueuePlannerRequest(line, request, save, options = null) {
   const trusted = restorePlannerRequest(request);
   if (!trusted) return { ok: false, reason: "invalid-request" };
   if (line.deleted) return { ok: false, reason: "line-deleted" };
@@ -142,14 +159,16 @@ function enqueuePlannerRequest(line, request, save) {
     }
   }
   const previousKnown = line.knownNoticeIds;
-  line.queue.push(trusted);
+  if (options && options.front === true) line.queue.unshift(trusted);
+  else line.queue.push(trusted);
   if (id) {
     line.knownNoticeIds = [...previousKnown, id].slice(-MAX_KNOWN_NOTICES);
   }
   let saved = false;
   try { saved = save(line) === true; } catch { saved = false; }
   if (!saved) {
-    const index = line.queue.lastIndexOf(trusted);
+    // Remove the request from the index it actually landed on.
+    const index = line.queue.indexOf(trusted);
     if (index >= 0) line.queue.splice(index, 1);
     if (id) line.knownNoticeIds = previousKnown;
     return { ok: false, reason: "save-failed" };
@@ -159,14 +178,15 @@ function enqueuePlannerRequest(line, request, save) {
 
 // Queue a user prompt. Position and log come before pump, so an idle line
 // reports the queue length the user saw before the pump took the request.
-function submitPrompt(line, request, { wasStarted, save, pump, onQueued }) {
-  const result = enqueuePlannerRequest(line, request, save);
+// `front` queues the request first (send-now); its position is then 1.
+function submitPrompt(line, request, { wasStarted, save, pump, onQueued, front }) {
+  const result = enqueuePlannerRequest(line, request, save, { front: front === true });
   if (!result.ok) {
     line.started = wasStarted;
     const status = result.reason === "invalid-request" ? 400 : result.reason === "line-deleted" ? 410 : 500;
     return { status, body: { error: `could not save prompt: ${result.reason}` } };
   }
-  const position = line.queue.length;
+  const position = front === true ? 1 : line.queue.length;
   if (onQueued) onQueued();
   if (!result.duplicate) pump(line);
   return { status: 202, body: { queued: true, position } };
@@ -191,4 +211,5 @@ module.exports = {
   restorePlannerRequests,
   queuedUserPromptProjection,
   cancelQueuedUserPrompt,
+  promoteQueuedUserPrompt,
 };
