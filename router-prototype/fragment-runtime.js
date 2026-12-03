@@ -8,6 +8,7 @@
 const crypto = require("node:crypto");
 const { applicableFragments } = require("./repo-fragments");
 const { reportForValidation } = require("./handoff");
+const { implementorBranchName } = require("./spawn-plan");
 
 const RESULT_TAIL = 4000;
 const FRAGMENT_STATUSES = ["running", "pass", "fail"];
@@ -18,6 +19,17 @@ const PASSING = ["done", "pass"];
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const strings = (value) => (Array.isArray(value) ? value.filter((x) => typeof x === "string") : []);
 const sanitizeName = (name) => String(name).toLowerCase().replace(/[^a-z0-9-]/g, "");
+
+// A worker name that is free in the line: the base name, else "<base>-2", "<base>-3" and so on (the rule
+// of the validator names). A name is not free when a worker has it, or when a worker has the branch that
+// branchFor gives for it. The workers of an older run stay in the line, so a new run needs new names.
+function uniqueWorkerName(line, base, branchFor) {
+  const workers = [...line.workers.values()];
+  const taken = (name) => workers.some((w) => w.name === name || (branchFor && w.branch && w.branch === branchFor(name)));
+  let name = base;
+  for (let n = 2; taken(name); n++) name = `${base}-${n}`;
+  return name;
+}
 
 // The run as saved in line.json, and its restore. Bad values get safe defaults.
 function serializeFragmentRun(run) {
@@ -150,7 +162,11 @@ function createFragmentRuntime(deps) {
     const inputs = { ...(node.inputs || {}) };
     const memberFields = { fragmentRun: run.id, fragmentScope: fragment.scope, fragmentEntry: nodeId,
       fragmentNode: node.fragment.node, startedBy: run.id };
-    const memberName = sanitizeName(`${run.validationSource.name}-${fragment.name}-${node.fragment.node}`);
+    const memberBase = sanitizeName(`${run.validationSource.name}-${fragment.name}-${node.fragment.node}`);
+    // Only a member with its own worktree has a name that must be free: it gives the branch.
+    const memberName = workspace === "own-worktree"
+      ? uniqueWorkerName(line, memberBase, (name) => implementorBranchName(line.id, name, source.trackerTicket))
+      : memberBase;
     let out;
     try {
       if (workspace === "own-worktree") {
@@ -396,5 +412,5 @@ function createFragmentRuntime(deps) {
     memberFieldsFor, adoptMember };
 }
 
-module.exports = { createFragmentRuntime, serializeFragmentRun, restoreFragmentRun, fragmentRunView,
+module.exports = { createFragmentRuntime, uniqueWorkerName, serializeFragmentRun, restoreFragmentRun, fragmentRunView,
   serializePendingWakes, restorePendingWakes };
