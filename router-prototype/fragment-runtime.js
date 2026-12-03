@@ -69,6 +69,12 @@ function fragmentRunView(run) {
     results: f.results.map(({ entry, from, outcome, final }) => ({ entry, from, outcome, final })) }));
 }
 
+// The queue of texts for a fragment planner that runs: it is saved and restored with the worker.
+const serializePendingWakes = (worker) => (Array.isArray(worker.pendingWakes) && worker.pendingWakes.length
+  ? { pendingWakes: worker.pendingWakes.filter((t) => typeof t === "string") } : {});
+const restorePendingWakes = (saved) => (Array.isArray(saved.pendingWakes)
+  ? { pendingWakes: saved.pendingWakes.filter((t) => typeof t === "string") } : {});
+
 function createFragmentRuntime(deps) {
   const { saveLine, slog, broadcast, runningCount, workerCap, gitHead, createOwnWorktree, createSourceChecker,
     createIntegration, startFragmentPlanner, resumeFragmentPlanner, stopWorker, completeRun } = deps;
@@ -289,6 +295,25 @@ function createFragmentRuntime(deps) {
   };
   const fragmentOf = (run, member) => Object.values(run.fragments).find((f) => f.scope === member.fragmentScope);
 
+  // The member fields of a worker that the planner of `fragment` starts on the node `nodeId`.
+  function memberFieldsFor(line, fragment, planner, nodeId) {
+    const node = line.graph.nodes[nodeId];
+    return { fragmentRun: planner.fragmentRun, fragmentScope: fragment.scope, fragmentEntry: planner.node,
+      fragmentNode: node && node.fragment ? node.fragment.node : nodeId, startedBy: planner.id };
+  }
+
+  // A worker that the planner of `fragment` started becomes a member: it reports to the planner, and its end
+  // is known to the fragment. The server calls this in the tick of the start, before any process can end.
+  function adoptMember(line, run, fragmentName, worker, startedBy) {
+    const fragment = run.fragments[fragmentName];
+    const planner = line.workers.get(startedBy);
+    if (!fragment || !planner) return false;
+    Object.assign(worker, memberFieldsFor(line, fragment, planner, worker.node));
+    if (!fragment.members.includes(worker.id)) fragment.members.push(worker.id);
+    saveLine(line);
+    return true;
+  }
+
   // A member delivered to the slot. A fragment without a planner ends when every entry has a final result.
   function receive(line, run, { from, outcome, text, final }) {
     const fragment = fragmentOf(run, from);
@@ -367,7 +392,9 @@ function createFragmentRuntime(deps) {
     if (!out || !out.ok) failFragment(line, run, fragment, (out && out.error) || "the fragment planner did not resume");
   }
 
-  return { createFragmentRun, drainPending, receive, concludeFragment, memberEnded, stop, reportText, recoverAfterLoad };
+  return { createFragmentRun, drainPending, receive, concludeFragment, memberEnded, stop, reportText, recoverAfterLoad,
+    memberFieldsFor, adoptMember };
 }
 
-module.exports = { createFragmentRuntime, serializeFragmentRun, restoreFragmentRun, fragmentRunView };
+module.exports = { createFragmentRuntime, serializeFragmentRun, restoreFragmentRun, fragmentRunView,
+  serializePendingWakes, restorePendingWakes };

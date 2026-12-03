@@ -4,6 +4,8 @@
 // is seeded in line.json (as in fragment-runtime-server.test.js). The `claude` binary is a fake. A fake run in
 // a folder under "fragments" is a fragment planner: it logs its arguments and acts as FAKE_MODE_FILE says
 // (HOLD: it waits for the router, FAIL: it exits with an error, TURN: it ends the turn at once).
+// A fake run in a worktree is a member (implementor or validator): FAKE_IMPL_MODE (HOLD, DONE, FAIL) and
+// FAKE_IMPL_TEXT say what it does. A planner that holds ends its turn when the file FAKE_RELEASE exists.
 // Any other fake run is the line planner: it waits for the router.
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -48,27 +50,37 @@ const HOLD = 'while kill -0 "$PPID" 2>/dev/null; do sleep 1; done; exit 0';
 const FAKE_CLAUDE = `#!/bin/sh
 case "$1" in --version|--help|-h|login|auth|--list-models) echo "fake 1.0"; exit 0;; esac
 case "$PWD" in
-  */fragments/*) ;;
+  */fragments/*) who=planner;;
+  */worktrees/*) who=member;;
   *) ${HOLD};;
 esac
-log="$FAKE_LOG_DIR/planner-$$.txt"
+log="$FAKE_LOG_DIR/$who-$$.txt"
 printf '%s\\n' "$PWD" "$@" > "$log"
 for arg in "$@"; do [ -f "$arg" ] && cat "$arg" >> "$log"; done
-mode=$(cat "$FAKE_MODE_FILE" 2>/dev/null || echo HOLD)
+if [ "$who" = member ]; then
+  mode=$(cat "$FAKE_IMPL_MODE" 2>/dev/null || echo HOLD)
+  text=$(cat "$FAKE_IMPL_TEXT" 2>/dev/null || echo "Member done.")
+else
+  mode=$(cat "$FAKE_MODE_FILE" 2>/dev/null || echo HOLD)
+  text="Turn done."
+fi
 printf '{"type":"system","subtype":"init","session_id":"fake-%s"}\\n' "$$"
 [ "$mode" = "FAIL" ] && exit 1
-text="Turn done."
 printf '{"type":"assistant","session_id":"fake-%s","message":{"id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"%s"}]}}\\n' "$$" "$text"
-[ "$mode" = "HOLD" ] && ${HOLD}
+if [ "$mode" = "HOLD" ] && [ "$who" = planner ]; then
+  while kill -0 "$PPID" 2>/dev/null && [ ! -f "$FAKE_RELEASE" ]; do sleep 0.2; done
+  rm -f "$FAKE_RELEASE"
+elif [ "$mode" = "HOLD" ]; then ${HOLD}; fi
 printf '{"type":"result","subtype":"success","session_id":"fake-%s","is_error":false,"result":"%s"}\\n' "$$" "$text"
 `;
 
-let root, linesDir, home, bin, src, router, modeFile, logDir;
+let root, linesDir, home, bin, src, router, modeFile, logDir, implModeFile, implTextFile, releaseFile;
 const lines = {};
 
 const start = async () => {
   router = await startRouter(linesDir, { ROUTER_ALLOW_LOCAL_REPOS: "1", DUCK_HOME: home,
-    FAKE_MODE_FILE: modeFile, FAKE_LOG_DIR: logDir, PATH: `${bin}:${process.env.PATH}` });
+    FAKE_MODE_FILE: modeFile, FAKE_LOG_DIR: logDir, FAKE_IMPL_MODE: implModeFile, FAKE_IMPL_TEXT: implTextFile,
+    FAKE_RELEASE: releaseFile, PATH: `${bin}:${process.env.PATH}` });
 };
 const call = async (method, pathname, body) => {
   const res = await fetch(router.base + pathname, { method, headers: { "Content-Type": "application/json" },
@@ -86,7 +98,13 @@ const requestsOf = (line) => {
   return [meta.activePlannerRequest, ...(meta.plannerQueue || [])].filter(Boolean);
 };
 const reportsOf = (line) => requestsOf(line).map((r) => JSON.stringify(r));
-const plannerLogs = () => fs.readdirSync(logDir).map((f) => fs.readFileSync(path.join(logDir, f), "utf8"));
+const plannerLogs = () => fs.readdirSync(logDir).filter((f) => f.startsWith("planner-"))
+  .map((f) => fs.readFileSync(path.join(logDir, f), "utf8"));
+// What the next member run does: HOLD, DONE or FAIL, and the text of its result.
+const setMember = (mode, text = "Member done.") => {
+  fs.writeFileSync(implModeFile, mode);
+  fs.writeFileSync(implTextFile, text);
+};
 
 async function until(fn, message) {
   for (let i = 0; i < 400; i++) {
@@ -105,7 +123,7 @@ async function makeLine(name, changedFile) {
   return line;
 }
 
-function seedSource(line) {
+function seedSource(line, { planApproved = true } = {}) {
   const worktree = path.join(linesDir, "worktrees", line.id, "app", "impl");
   fs.mkdirSync(path.dirname(worktree), { recursive: true });
   const baseCommit = git(line.clone, "rev-parse", "HEAD");
@@ -116,7 +134,7 @@ function seedSource(line) {
   git(worktree, "commit", "-qm", "change");
   const meta = readLine(line);
   meta.started = true;
-  meta.planApproved = true;
+  meta.planApproved = planApproved;
   // The planner takes its harness from the slot: it runs on the fake claude.
   meta.nodeSettings = { "repo-checks": { harness: "claude", model: "fake-model", effort: "medium" } };
   meta.workers = [{ id: "i1", name: "impl", node: "backend-impl", role: "implementor", persona: "backend",
@@ -133,6 +151,9 @@ test.before(async () => {
   bin = path.join(root, "bin");
   logDir = path.join(root, "logs");
   modeFile = path.join(root, "mode");
+  implModeFile = path.join(root, "member-mode");
+  implTextFile = path.join(root, "member-text");
+  releaseFile = path.join(root, "release");
   for (const dir of [linesDir, bin, logDir, path.join(home, "pipelines")]) fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(home, "pipelines", "plannertest.yaml"), PIPELINE);
   fs.writeFileSync(path.join(bin, "claude"), FAKE_CLAUDE, { mode: 0o755 });
@@ -149,10 +170,11 @@ test.before(async () => {
   setMode("HOLD");
   // Lines load at boot: make them with a first router, seed them, then start the router for the cases.
   await start();
-  const names = { begin: "svc/a.txt", fail: "svc/b.txt", restart: "svc/c.txt" };
+  const names = { begin: "svc/a.txt", fail: "svc/b.txt", restart: "svc/c.txt", calls: "svc/d.txt", pass: "svc/e.txt",
+    conclude: "svc/f.txt", memberfail: "svc/g.txt", wake: "svc/h.txt" };
   for (const [key, file] of Object.entries(names)) lines[key] = await makeLine(key, file);
   await stopRouter(router);
-  for (const line of Object.values(lines)) seedSource(line);
+  for (const line of Object.values(lines)) seedSource(line, { planApproved: true });
   await start();
 });
 
@@ -228,4 +250,168 @@ test("a restart while the planner runs: the fragment goes on and the planner get
   await wait(300);
   assert.equal(requestsOf(line).length, 0, "the line planner hears nothing");
   assert.equal((await call("POST", `/api/protocol/workers/${run.id}/stop`)).status, 202);
+});
+
+// ---- The calls of the planner ----
+
+const instancePath = (line, planner, name) =>
+  `/api/protocol/lines/${line.id}/instances/${planner.id}/interactions/${name}`;
+const planCall = (line, planner, name, body) => call("POST", instancePath(line, planner, name), body);
+// The node ids of the fragment have the prefix of the scope: "lead" is the node of the planner.
+const nodeOf = (planner, name) => planner.node.replace(/lead$/, name);
+const memberOf = (line, planner, name) => readLine(line).workers.find((w) => w.node === nodeOf(planner, name));
+
+async function startPlanner(line) {
+  setMode("HOLD");
+  setMember("HOLD");
+  assert.equal((await startSlot(line)).status, 201);
+  return until(() => { const p = plannerOf(line); return p && p.status === "running" ? p : null; }, "the planner runs");
+}
+const waitWakes = (line, count) => until(() => {
+  const planner = plannerOf(line);
+  return (planner.pendingWakes || []).length === count ? planner : null;
+}, `${count} queued wake texts`);
+// The planner ends its turn; the router delivers the queue as the next turn.
+const releasePlanner = (line, text) => {
+  fs.writeFileSync(releaseFile, "");
+  return until(() => plannerLogs().find((t) => t.includes(text)), `a planner turn with '${text}'`);
+};
+
+test("the planner calls: the caller, the fragment limits, the defaults and conclude", { timeout: 60_000 }, async () => {
+  const line = lines.calls;
+  let planner = await startPlanner(line);
+  assert.ok(planner.prompt.startsWith("FRAGMENT PLANNER. You coordinate one repository fragment."));
+  const log = await until(() => plannerLogs().find((t) => t.includes("FRAGMENT PLANNER.")), "the first prompt");
+  assert.match(log, /No plan approval applies to you: start the work now\./);
+  const impl = nodeOf(planner, "impl");
+  // The line path needs an approved plan to start the slot. The API cannot take the approval back, so the
+  // line file changes while the router is down; the restart resumes the planner (it holds again).
+  await until(() => plannerOf(line).sessionId, "the planner has a session");
+  await stopRouter(router);
+  const meta = readLine(line);
+  meta.planApproved = false;
+  fs.writeFileSync(path.join(line.dir, "line.json"), JSON.stringify(meta));
+  await start();
+  planner = await until(() => { const p = plannerOf(line); return p && p.status === "running" ? p : null; },
+    "the planner runs again");
+  // 404 and 403: the caller must be a running fragment planner of the line.
+  assert.equal((await call("POST", `/api/protocol/lines/${line.id}/instances/nope/interactions/start`, {})).status, 404);
+  assert.equal((await call("POST", `/api/protocol/lines/nope/instances/${planner.id}/interactions/start`, {})).status, 404);
+  assert.equal((await planCall(line, planner, "nothing", {})).status, 404);
+  const asImplementor = await call("POST", `/api/protocol/lines/${line.id}/instances/i1/interactions/start`, { to: impl });
+  assert.equal(asImplementor.status, 403);
+  assert.equal(asImplementor.body.error, "the caller is not a running fragment planner of this line");
+  // The fragment limits: a node of the line, and an instance of the line.
+  const outsideNode = await planCall(line, planner, "start", { to: "backend-impl", task: "x" });
+  assert.equal(outsideNode.status, 403);
+  assert.equal(outsideNode.body.error, "the node or instance is outside the fragment of the caller");
+  const outsideSource = await planCall(line, planner, "start", { to: nodeOf(planner, "val"), source: "i1" });
+  assert.equal(outsideSource.status, 403);
+  // The line plan is not approved (seeded so): no plan approval applies to the planner. The defaults give
+  // the repository and the head of the source.
+  assert.equal(readLine(line).planApproved, false);
+  const started = await planCall(line, planner, "start", { to: impl, task: "Write the docs." });
+  assert.equal(started.status, 201, JSON.stringify(started.body));
+  const member = memberOf(line, planner, "impl");
+  assert.equal(started.body.instance.baseCommit, line.sourceHead);
+  assert.equal(member.baseCommit, line.sourceHead);
+  assert.equal(member.repo, "app");
+  assert.deepEqual([member.fragmentRun, member.fragmentScope, member.fragmentEntry, member.fragmentNode, member.startedBy],
+    [planner.fragmentRun, planner.fragmentScope, planner.node, "impl", planner.id]);
+  assert.ok(Object.values(runOf(line).fragments)[0].members.includes(member.id));
+  // conclude: the fields, then the members that still run.
+  const maybe = await planCall(line, planner, "conclude", { verdict: "maybe", summary: "s" });
+  assert.equal(maybe.status, 400);
+  assert.equal(maybe.body.code, "INTERACTION_FIELDS");
+  const busy = await planCall(line, planner, "conclude", { verdict: "pass", summary: "s" });
+  assert.equal(busy.status, 409);
+  assert.equal(busy.body.error, "members of the fragment still run");
+  assert.deepEqual(busy.body.running.map((w) => w.id), [member.id]);
+  assert.equal(requestsOf(line).length, 0, "nothing reaches the line planner");
+  assert.equal((await call("POST", `/api/protocol/workers/${runOf(line).id}/stop`)).status, 202);
+});
+
+test("a pass: reports queue while the planner runs, then the next turn; one report for the line planner", { timeout: 90_000 }, async () => {
+  const line = lines.pass;
+  const planner = await startPlanner(line);
+  setMember("DONE", "IMPL REPORT ONE");
+  const started = await planCall(line, planner, "start", { to: nodeOf(planner, "impl"), task: "Write the docs." });
+  assert.equal(started.status, 201, JSON.stringify(started.body));
+  const implId = started.body.instance.workerId;
+  // The report of the member waits for the end of the turn; the line planner never gets it.
+  assert.match((await waitWakes(line, 1)).pendingWakes[0], /IMPL REPORT ONE/);
+  assert.equal(requestsOf(line).length, 0);
+  await releasePlanner(line, "IMPL REPORT ONE");
+  await until(() => { const p = plannerOf(line); return p.status === "running" && !(p.pendingWakes || []).length; },
+    "the queue is empty and a new turn runs");
+  setMember("DONE", "VERDICT: PASS the docs are complete");
+  const checked = await planCall(line, planner, "start", { to: nodeOf(planner, "val"), source: implId,
+    criteria: "The docs are complete." });
+  assert.equal(checked.status, 201, JSON.stringify(checked.body));
+  const valId = checked.body.instance.validatorId;
+  assert.equal(readLine(line).workers.find((w) => w.id === valId).startedBy, planner.id);
+  const noEdge = await planCall(line, planner, "feedback", { instance: valId, instructions: "Again." });
+  assert.equal(noEdge.status, 403);
+  assert.equal(noEdge.body.code, "NO_EDGE");
+  assert.ok(noEdge.body.allowed.length > 0);
+  await waitWakes(line, 1);
+  await releasePlanner(line, "VERDICT: PASS the docs are complete");
+  await until(() => plannerOf(line).status === "running", "a new turn runs");
+  const done = await planCall(line, planner, "conclude", { verdict: "pass", summary: "The docs are complete." });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.deepEqual(done.body, { concluded: true, verdict: "pass" });
+  await until(() => reportsOf(line).length, "the slot report");
+  await wait(300);
+  const reports = reportsOf(line);
+  assert.equal(reports.length, 1, "exactly one report for the line planner");
+  assert.match(reports[0], /FRAGMENT REPORT/);
+  assert.match(reports[0], /VERDICT: PASS/);
+  // The fragment ended: the planner may not call again.
+  const late = await planCall(line, planner, "start", { to: nodeOf(planner, "impl"), task: "More." });
+  assert.equal(late.status, 403);
+});
+
+test("a fail: conclude fail gives one report through the fail port", { timeout: 60_000 }, async () => {
+  const line = lines.conclude;
+  const planner = await startPlanner(line);
+  const done = await planCall(line, planner, "conclude", { verdict: "fail", summary: "The docs are not complete." });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  await until(() => reportsOf(line).length, "the slot report");
+  await wait(300);
+  assert.equal(reportsOf(line).length, 1);
+  assert.match(reportsOf(line)[0], /VERDICT: FAIL/);
+  assert.match(reportsOf(line)[0], /The docs are not complete\./);
+  assert.equal(runOf(line).verdict, "fail");
+});
+
+test("a member that fails: the planner hears it, the line planner does not, the fragment goes on", { timeout: 60_000 }, async () => {
+  const line = lines.memberfail;
+  const planner = await startPlanner(line);
+  setMember("FAIL");
+  assert.equal((await planCall(line, planner, "start", { to: nodeOf(planner, "impl"), task: "Write the docs." })).status, 201);
+  const waiting = await waitWakes(line, 1);
+  assert.match(waiting.pendingWakes[0], /WORKER FAILURE/);
+  await wait(300);
+  assert.equal(requestsOf(line).length, 0, "the line planner hears nothing");
+  const run = runOf(line);
+  assert.equal(run.status, "running");
+  assert.equal(Object.values(run.fragments)[0].status, "running");
+  assert.equal((await call("POST", `/api/protocol/workers/${run.id}/stop`)).status, 202);
+});
+
+test("a restart with a queued wake: the planner turn has ROUTER RESTARTED and the queued text", { timeout: 60_000 }, async () => {
+  const line = lines.wake;
+  const planner = await startPlanner(line);
+  setMember("DONE", "IMPL REPORT QUEUED");
+  assert.equal((await planCall(line, planner, "start", { to: nodeOf(planner, "impl"), task: "Write the docs." })).status, 201);
+  await waitWakes(line, 1);
+  setMode("TURN");
+  await stopRouter(router);
+  assert.equal(plannerOf(line).pendingWakes.length, 1, "the queue is saved");
+  await start();
+  const log = await until(() => plannerLogs().find((t) => t.includes("ROUTER RESTARTED") && t.includes("IMPL REPORT QUEUED")),
+    "the restart turn with the queued text");
+  assert.ok(log.indexOf("ROUTER RESTARTED") < log.indexOf("IMPL REPORT QUEUED"));
+  await until(() => !(plannerOf(line).pendingWakes || []).length, "the queue is empty");
+  assert.equal((await call("POST", `/api/protocol/workers/${runOf(line).id}/stop`)).status, 202);
 });
