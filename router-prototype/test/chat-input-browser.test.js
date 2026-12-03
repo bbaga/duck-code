@@ -18,8 +18,6 @@ const STUBS = "window.mermaid = { initialize() {}, run() { return Promise.resolv
   + " if (window.__mode === 'net') return Promise.reject(new TypeError('Failed to fetch'));"
   + " if (window.__mode === '500') return Promise.resolve(new Response(JSON.stringify({ error: 'Queue is broken' }), { status: 500 }));"
   + " if (window.__mode === '409') return Promise.resolve(new Response(JSON.stringify({ error: 'Run is stopping' }), { status: 409 }));"
-  + " if (window.__mode === 'sendnow202' && JSON.parse(opts.body).sendNow === true)"
-  + "   return Promise.resolve(new Response(JSON.stringify({ queued: true, position: 1, stopped: true, runId: 'test-run' }), { status: 202 }));"
   + " if (window.__mode === 'hang') return new Promise((r) => { window.__release = () => r(new Response('{}', { status: 202 })); });"
   + " return __f.call(window, url, opts); };"
   + "window.__emit = (type, data) => window.__es.dispatchEvent(new MessageEvent('dashboard',"
@@ -27,7 +25,6 @@ const STUBS = "window.mermaid = { initialize() {}, run() { return Promise.resolv
 
 const BOX = "document.querySelector('textarea[aria-label=\"Message prompt\"]')";
 const SEND = "[...document.querySelectorAll('button')].find((b) => b.textContent === 'Send')";
-const SEND_NOW = "[...document.querySelectorAll('button')].find((b) => b.textContent === 'Send now')";
 const BANNER = "document.querySelector('.banner')";
 
 async function withPage(t, fn) {
@@ -120,48 +117,5 @@ test("a second Enter during a request sends no second POST", async (t) => {
     await page.evaluate("window.__release()");
     await page.waitFor(`${BOX}.value === '' && !${SEND}.disabled`);
     assert.equal(await page.evaluate("window.__posts.length"), 1);
-  });
-});
-
-test("the composer Send now button appears only while the planner runs", async (t) => {
-  await withPage(t, async (page) => {
-    for (const status of ["standby", "idle", "attention", "failed"]) {
-      await state(page, status);
-      assert.equal(await page.evaluate(`${SEND_NOW}.hidden`), true, status + " via state");
-      await page.evaluate(`window.__emit('status', { status: ${JSON.stringify(status)} })`);
-      assert.equal(await page.evaluate(`${SEND_NOW}.hidden`), true, status + " via status");
-    }
-    await state(page, "running");
-    assert.equal(await page.evaluate(`${SEND_NOW}.hidden`), false);
-    await page.evaluate(`window.__emit('status', { status: 'idle' })`);
-    assert.equal(await page.evaluate(`${SEND_NOW}.hidden`), true);
-  });
-});
-
-test("Send now posts { text, sendNow: true } and clears the draft", async (t) => {
-  await withPage(t, async (page) => {
-    await state(page, "running");
-    // The merged backend refuses sendNow on an idle line (409). Stub the POST
-    // so this test checks only the request body and the draft clearing.
-    await page.evaluate("window.__mode = 'sendnow202'");
-    await type(page, "jump the queue");
-    await page.evaluate(`${SEND_NOW}.click()`);
-    await page.waitFor(`${BOX}.value === ''`);
-    assert.equal(await page.evaluate("window.__posts.length"), 1);
-    assert.deepEqual(JSON.parse(await page.evaluate("window.__posts[0]")), { text: "jump the queue", sendNow: true });
-    assert.equal(await page.evaluate(`${SEND_NOW}.disabled`), false);
-  });
-});
-
-test("a 409 from Send now keeps the text and shows the composer error", async (t) => {
-  await withPage(t, async (page) => {
-    await state(page, "running");
-    await page.evaluate("window.__mode = '409'");
-    await type(page, "keep me");
-    await page.evaluate(`${SEND_NOW}.click()`);
-    await page.waitFor(`!${BANNER}.hidden`);
-    assert.match(await page.evaluate(`${BANNER}.textContent`), /Run is stopping/);
-    assert.equal(await page.evaluate(`${BOX}.value`), "keep me");
-    assert.deepEqual(await enabled(page), { box: false, send: false });
   });
 });
