@@ -17,7 +17,13 @@
   const LAYOUT_KEY = "duck.pipelineCanvas.";
   const NODE_TYPE_MIME = "application/x-duck-node-type";
 
-  const arrowKey = (from, to, name) => from + "->" + to + ":" + name;
+  const PORT_OFFSET = 15; // the pass and fail handles sit this far above and below the middle of the right side
+  const PORTS = ["pass", "fail"];
+
+  // The key of an arrow. A port edge has the port in the key: "<from>.<port>-><to>:<name>".
+  const arrowKey = (from, to, name, port) => from + (port ? "." + port : "") + "->" + to + ":" + name;
+  // True for a node of a type with runner "fragment": the slot of the repository fragments.
+  const isSlot = (palette, node) => !!node && ((palette && palette.nodeTypes) || []).some((t) => t.name === node.type && t.runner === "fragment");
   const compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
   // The id of a new node: the type name, then "<type>-2", "<type>-3" ... It must match idPattern.
@@ -39,6 +45,14 @@
   }
 
   // The anchor pair with the shortest distance. Two arrows of one node to itself use right and top.
+  // The anchor of boxB that is nearest to the right side of boxA: where a port arrow ends.
+  function nearestToAnchor(boxA, boxB) {
+    const from = anchorPoints(boxA).right;
+    const points = anchorPoints(boxB);
+    return ANCHORS.reduce((best, a) => (Math.hypot(points[a].x - from.x, points[a].y - from.y)
+      < Math.hypot(points[best].x - from.x, points[best].y - from.y) ? a : best));
+  }
+
   function nearestAnchorPair(boxA, boxB) {
     if (boxA === boxB) return { fromAnchor: "right", toAnchor: "top" };
     const pa = anchorPoints(boxA), pb = anchorPoints(boxB);
@@ -73,7 +87,7 @@
   // One arrow for each interaction of each edge.
   function arrowsOf(model) {
     return model.edges.flatMap((edge) => edge.interactions.map((interaction) => (
-      { key: arrowKey(edge.from, edge.to, interaction), from: edge.from, to: edge.to, interaction })));
+      { key: arrowKey(edge.from, edge.to, interaction, edge.port), from: edge.from, ...(edge.port ? { port: edge.port } : {}), to: edge.to, interaction })));
   }
 
   // The anchors of each arrow (stored, or the nearest pair) and its offset at both ends.
@@ -86,8 +100,15 @@
       const stored = layout.arrows && layout.arrows[a.key];
       const pair = stored && stored.fromAnchor && stored.toAnchor ? stored : nearestAnchorPair(layout.nodes[a.from], layout.nodes[a.to]);
       routes[a.key] = { fromAnchor: pair.fromAnchor, toAnchor: pair.toAnchor, fromOffset: 0, toOffset: 0, fromIndex: 0, toIndex: 0, rank: 0 };
-      (ends[a.from + "/" + pair.fromAnchor] = ends[a.from + "/" + pair.fromAnchor] || []).push({ a, other: a.to, dir: "out", node: a.from, anchor: pair.fromAnchor });
-      (ends[a.to + "/" + pair.toAnchor] = ends[a.to + "/" + pair.toAnchor] || []).push({ a, other: a.from, dir: "in", node: a.to, anchor: pair.toAnchor });
+      if (a.port) {
+        // A port arrow leaves its handle on the right side. Only its end is spread at the target.
+        const toAnchor = stored && stored.toAnchor ? stored.toAnchor : nearestToAnchor(layout.nodes[a.from], layout.nodes[a.to]);
+        Object.assign(routes[a.key], { fromAnchor: "right", toAnchor, fromOffset: a.port === "pass" ? -PORT_OFFSET : PORT_OFFSET });
+      } else {
+        (ends[a.from + "/" + pair.fromAnchor] = ends[a.from + "/" + pair.fromAnchor] || []).push({ a, other: a.to, dir: "out", node: a.from, anchor: pair.fromAnchor });
+      }
+      const toAnchor = routes[a.key].toAnchor;
+      (ends[a.to + "/" + toAnchor] = ends[a.to + "/" + toAnchor] || []).push({ a, other: a.from, dir: "in", node: a.to, anchor: toAnchor });
     }
     for (const list of Object.values(ends)) {
       list.sort((p, q) => compare(p.other, q.other) || compare(p.a.interaction, q.a.interaction) || compare(p.dir, q.dir));
@@ -182,38 +203,45 @@
   }
 
   // Removes one interaction of an edge. The edge goes away when it has no interaction left.
-  function removeArrow(model, from, to, name) {
-    const edges = model.edges.map((e) => (e.from === from && e.to === to
+  function removeArrow(model, from, to, name, port) {
+    const edges = model.edges.map((e) => (sameEdge(from, to, port)(e)
       ? { ...e, interactions: e.interactions.filter((i) => i !== name) } : e)).filter((e) => e.interactions.length);
     return withModel(model, { edges });
   }
 
-  const sameEdge = (from, to) => (e) => e.from === from && e.to === to;
+  // An edge is named by its ends and its port (none for a plain edge).
+  const sameEdge = (from, to, port) => (e) => e.from === from && e.to === to && e.port === port;
 
   // Adds names to the edge from -> to. The edge is made when it is missing; a name is never added twice.
-  function addInteractions(model, from, to, names) {
-    const edge = model.edges.find(sameEdge(from, to));
+  function addInteractions(model, from, to, names, port) {
+    const edge = model.edges.find(sameEdge(from, to, port));
     const old = edge ? edge.interactions : [];
     const added = [...new Set(names)].filter((n) => !old.includes(n));
-    if (!edge) return withModel(model, { edges: [...model.edges, { from, to, interactions: added }] });
+    if (!edge) return withModel(model, { edges: [...model.edges, { from, ...(port ? { port } : {}), to, interactions: added }] });
     return withModel(model, { edges: model.edges.map((e) => (e === edge ? { ...e, interactions: [...old, ...added] } : e)) });
   }
 
   // Sets the interactions of the edge from -> to. An empty list removes the edge.
-  function setInteractions(model, from, to, names) {
+  function setInteractions(model, from, to, names, port) {
     const wanted = [...new Set(names)];
-    if (!wanted.length) return withModel(model, { edges: model.edges.filter((e) => !sameEdge(from, to)(e)) });
-    const edge = model.edges.find(sameEdge(from, to));
-    if (!edge) return addInteractions(model, from, to, wanted);
+    if (!wanted.length) return withModel(model, { edges: model.edges.filter((e) => !sameEdge(from, to, port)(e)) });
+    const edge = model.edges.find(sameEdge(from, to, port));
+    if (!edge) return addInteractions(model, from, to, wanted, port);
     const kept = edge.interactions.filter((n) => wanted.includes(n));
     return withModel(model, { edges: model.edges.map((e) => (e === edge ? { ...e, interactions: [...kept, ...wanted.filter((n) => !kept.includes(n))] } : e)) });
   }
 
+  // Moves one interaction from the edge with port `oldPort` to the edge with port `newPort` (undefined: a plain edge).
+  function setArrowPort(model, from, to, name, oldPort, newPort) {
+    if (oldPort === newPort) return model;
+    return addInteractions(removeArrow(model, from, to, name, oldPort), from, to, [name], newPort);
+  }
+
   // Stores the anchors of the arrows that are new on from -> to. Old arrows keep their anchors.
-  function rememberAnchors(layout, from, to, names, pair) {
+  function rememberAnchors(layout, from, to, names, pair, port) {
     const arrows = { ...layout.arrows };
     for (const name of names) {
-      const key = arrowKey(from, to, name);
+      const key = arrowKey(from, to, name, port);
       if (!arrows[key]) arrows[key] = { fromAnchor: pair.fromAnchor, toAnchor: pair.toAnchor };
     }
     return { ...layout, arrows };
@@ -243,7 +271,8 @@
   }
 
   const api = { NODE_SIZE, LAYOUT_KEY, NODE_TYPE_MIME, arrowKey, nextNodeId, anchorPoints, nearestAnchorPair, paletteGroups,
-    arrowsOf, anchorOffsets, offsetPoint, arrowCurve, arrowBow, labelPosition, nextFreePosition, addNode, removeNode, removeArrow, addInteractions, setInteractions, rememberAnchors, pruneLayout, layoutInput };
+    arrowsOf, anchorOffsets, offsetPoint, arrowCurve, arrowBow, labelPosition, nextFreePosition, addNode, removeNode, removeArrow, addInteractions, setInteractions, rememberAnchors, pruneLayout, layoutInput,
+    PORTS, isSlot, setArrowPort, nearestToAnchor };
   if (!win || typeof document === "undefined") return api;
 
   // ---- DOM (browser only) ----
@@ -271,6 +300,7 @@
     try { localStorage.setItem(LAYOUT_KEY + inst.name, JSON.stringify(inst.layout)); } catch { /* storage is optional */ }
   }
 
+  const selectionKey = (sel) => arrowKey(sel.from, sel.to, sel.interaction, sel.port);
   const sameSelection = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
   function notify() {
@@ -288,7 +318,7 @@
     const sel = inst.selection;
     for (const g of inst.svg.querySelectorAll("[data-node]")) g.classList.toggle("sel", !!sel && sel.kind === "node" && sel.id === g.dataset.node);
     for (const g of inst.svg.querySelectorAll("[data-arrow]")) {
-      g.classList.toggle("sel", !!sel && sel.kind === "arrow" && arrowKey(sel.from, sel.to, sel.interaction) === g.dataset.arrow);
+      g.classList.toggle("sel", !!sel && sel.kind === "arrow" && selectionKey(sel) === g.dataset.arrow);
     }
   }
 
@@ -298,7 +328,7 @@
     inst.layout = pruneLayout(inst.layout, model);
     const sel = inst.selection;
     if (sel && sel.kind === "node" && !model.nodes.some((n) => n.id === sel.id)) inst.selection = null;
-    if (sel && sel.kind === "arrow" && !arrowsOf(model).some((a) => a.key === arrowKey(sel.from, sel.to, sel.interaction))) inst.selection = null;
+    if (sel && sel.kind === "arrow" && !arrowsOf(model).some((a) => a.key === selectionKey(sel))) inst.selection = null;
     saveLayout();
     draw();
     notify();
@@ -322,7 +352,7 @@
   function deleteSelection() {
     const s = inst.selection;
     if (!s || inst.readOnly) return;
-    commit(s.kind === "node" ? removeNode(inst.model, s.id) : removeArrow(inst.model, s.from, s.to, s.interaction));
+    commit(s.kind === "node" ? removeNode(inst.model, s.id) : removeArrow(inst.model, s.from, s.to, s.interaction, s.port));
   }
 
   // The boxes of all nodes. A node without a stored position gets its place from layoutGraph.
@@ -358,26 +388,44 @@
     document.addEventListener("pointercancel", onUp);
   }
 
+  // The second border, the "external" badge (on the top border, so that it hides no port label), and the pass and fail handles of a slot node.
+  function slotDecoration(box) {
+    const parts = [make("svg:rect", { class: "cvSlotInner", x: box.x + 4, y: box.y + 4, width: box.width - 8, height: box.height - 8, rx: 3 }),
+      make("svg:rect", { class: "cvBadge", x: box.x + box.width - 66, y: box.y - 9, width: 52, height: 16, rx: 8 }),
+      make("svg:text", { class: "cvBadgeText", x: box.x + box.width - 40, y: box.y - 1, "text-anchor": "middle", "dominant-baseline": "central" }, "external")];
+    const middle = box.y + box.height / 2;
+    for (const port of PORTS) {
+      const y = middle + (port === "pass" ? -PORT_OFFSET : PORT_OFFSET);
+      parts.push(make("svg:text", { class: "cvPortLabel", x: box.x + box.width - 14, y, "text-anchor": "end", "dominant-baseline": "central" }, port),
+        make("svg:circle", { class: "cvAnchor cvPort " + port, "data-port": port, cx: box.x + box.width, cy: y, r: 6 }));
+    }
+    return parts;
+  }
+
   function drawNode(node, box) {
     const start = node.id === inst.model.start;
-    const g = make("svg:g", { class: "pgNode cvNode" + (start ? " start" : ""), "data-node": node.id, tabindex: "0", role: "button",
-      "aria-label": "Node " + node.id + ", type " + node.type + (start ? ", start node" : "") });
+    const slot = isSlot(inst.palette, node);
+    const g = make("svg:g", { class: "pgNode cvNode" + (start ? " start" : "") + (slot ? " slot" : ""), "data-node": node.id, tabindex: "0", role: "button",
+      "aria-label": "Node " + node.id + ", type " + node.type + (slot ? ", external slot with the ports pass and fail" : "") + (start ? ", start node" : "") });
     g.append(make("svg:rect", { x: box.x, y: box.y, width: box.width, height: box.height, rx: 6 }),
       make("svg:text", { x: box.x + 10, y: box.y + 21, class: "pgNodeId" }, node.id),
       make("svg:text", { x: box.x + 10, y: box.y + 38, class: "pgNodeType" }, node.type || ""));
     if (start) g.append(make("svg:text", { x: box.x + 10, y: box.y + 55, class: "pgNodeCfg" }, "▶ start"));
+    if (slot) g.append(...slotDecoration(box));
     const points = anchorPoints(box);
     for (const anchor of ANCHORS) {
       g.append(make("svg:circle", { class: "cvAnchor", "data-anchor": anchor, cx: points[anchor].x, cy: points[anchor].y, r: 6 }));
     }
     g.addEventListener("pointerdown", (ev) => {
+      const port = ev.target.closest("[data-port]");
+      if (port) { startConnection(ev, node.id, "right", port.dataset.port); return; } // a port handle never moves the node
       const anchor = ev.target.closest("[data-anchor]");
       if (anchor) { startConnection(ev, node.id, anchor.dataset.anchor); return; } // an anchor never moves the node
       select({ kind: "node", id: node.id });
       g.focus({ preventScroll: true });
       startDrag(ev, node.id);
     });
-    g.addEventListener("click", (ev) => { if (!ev.target.closest("[data-anchor]")) select({ kind: "node", id: node.id }); });
+    g.addEventListener("click", (ev) => { if (!ev.target.closest("[data-anchor], [data-port]")) select({ kind: "node", id: node.id }); });
     return g;
   }
 
@@ -387,16 +435,17 @@
     const bow = arrowBow(route, p1, p2);
     const curve = arrowCurve(p1, route.fromAnchor, p2, route.toAnchor, 0.5, bow, area);
     const style = win.pipelineUI.choreoStyle({ interactions: [a.interaction] });
-    const g = make("svg:g", { class: "cvArrow", "data-arrow": a.key, "data-from": a.from, "data-to": a.to, "data-interaction": a.interaction,
-      tabindex: "0", role: "button", "aria-label": "Arrow " + a.interaction + " from " + a.from + " to " + a.to });
+    const g = make("svg:g", { class: "cvArrow" + (a.port ? " port" : ""), "data-arrow": a.key, "data-from": a.from, "data-to": a.to, "data-interaction": a.interaction,
+      tabindex: "0", role: "button", "aria-label": "Arrow " + a.interaction + " from " + a.from + (a.port ? " port " + a.port : "") + " to " + a.to });
+    if (a.port) g.setAttribute("data-port", a.port);
     g.append(make("svg:path", { d: curve.d, class: win.pipelineUI.edgeClassName({ kind: "interaction", style, dashed: style === "rework" }),
       "marker-end": "url(#cvArrowHead)" }),
     make("svg:path", { d: curve.d, class: "cvHit" }));
     g.addEventListener("click", () => {
-      select({ kind: "arrow", from: a.from, to: a.to, interaction: a.interaction });
+      select({ kind: "arrow", from: a.from, ...(a.port ? { port: a.port } : {}), to: a.to, interaction: a.interaction });
       g.focus({ preventScroll: true });
     });
-    g.addEventListener("dblclick", () => openInteractionDialog(a.from, a.to));
+    g.addEventListener("dblclick", () => openInteractionDialog(a.from, a.to, undefined, a.port));
     const width = a.interaction.length * 7 + 10;
     const spot = labelPosition(p1, route.fromAnchor, p2, route.toAnchor, bow, 0.5 + route.fromIndex * 0.08, Object.values(boxes), width, placed, area);
     placed.push({ x: spot.x, y: spot.y, width });
@@ -437,7 +486,7 @@
     markSelection();
     if (hadFocus && inst.selection) {
       const sel = inst.selection;
-      const key = sel.kind === "node" ? "[data-node=\"" + sel.id + "\"]" : "[data-arrow=\"" + arrowKey(sel.from, sel.to, sel.interaction) + "\"]";
+      const key = sel.kind === "node" ? "[data-node=\"" + sel.id + "\"]" : "[data-arrow=\"" + selectionKey(sel) + "\"]";
       const target = svg.querySelector(key);
       if (target) target.focus({ preventScroll: true });
     }
@@ -464,11 +513,13 @@
     return node && node.dataset.node !== fromId ? { anchor, node: node.dataset.node } : null;
   }
 
-  function startConnection(ev, fromId, fromAnchor) {
+  // port: "pass" or "fail" for a drag from a port handle of a slot node; the arrow then is a port edge.
+  function startConnection(ev, fromId, fromAnchor, port) {
     if (inst.readOnly || ev.button !== 0) return;
     ev.preventDefault();
     removeTemp();
-    const start = anchorPoints(nodeBoxes()[fromId])[fromAnchor];
+    const box = nodeBoxes()[fromId];
+    const start = offsetPoint(box, fromAnchor, port ? (port === "pass" ? -PORT_OFFSET : PORT_OFFSET) : 0);
     const temp = make("svg:path", { class: "cvTemp", d: "M" + start.x + " " + start.y });
     inst.svg.append(temp);
     inst.temp = temp;
@@ -482,7 +533,7 @@
       if (!hit) { removeTemp(); return; }
       const end = anchorPoints(nodeBoxes()[hit.node])[hit.anchor.dataset.anchor];
       temp.setAttribute("d", "M" + start.x + " " + start.y + " L" + end.x + " " + end.y);
-      openInteractionDialog(fromId, hit.node, { fromAnchor, toAnchor: hit.anchor.dataset.anchor });
+      openInteractionDialog(fromId, hit.node, { fromAnchor, toAnchor: hit.anchor.dataset.anchor }, port);
     };
     const onMove = (e) => {
       const p = svgPoint(e);
@@ -501,9 +552,9 @@
   }
 
   // The keyboard path: "c" on a selected node, arrow keys choose the target, Enter opens the dialog.
-  function startKeyConnection(fromId) {
+  function startKeyConnection(fromId, port) {
     const targets = inst.model.nodes.map((n) => n.id).filter((id) => id !== fromId);
-    inst.connect = { from: fromId, targets, index: 0 };
+    inst.connect = { from: fromId, port, targets, index: 0 };
     markTarget(targets[0]);
     inst.canvasHost.setAttribute("aria-live", "polite");
   }
@@ -525,7 +576,8 @@
       const boxes = nodeBoxes();
       const to = c.targets[c.index];
       endKeyConnection();
-      openInteractionDialog(c.from, to, nearestAnchorPair(boxes[c.from], boxes[to]));
+      const pair = c.port ? { fromAnchor: "right", toAnchor: nearestToAnchor(boxes[c.from], boxes[to]) } : nearestAnchorPair(boxes[c.from], boxes[to]);
+      openInteractionDialog(c.from, to, pair, c.port);
     } else if (ev.key === "Escape") {
       ev.preventDefault();
       endKeyConnection();
@@ -542,7 +594,8 @@
   }
 
   // pair is given for a new connection (the anchors of the drag). Without pair the dialog edits the pair from -> to.
-  async function openInteractionDialog(from, to, pair) {
+  // port: "pass" or "fail" for a port edge of a slot node, else undefined.
+  async function openInteractionDialog(from, to, pair, port) {
     if (!inst || inst.readOnly) return;
     const edit = !pair;
     const dialog = make("dialog", { class: "cvDialog", "aria-labelledby": "cvDlgTitle" });
@@ -552,7 +605,7 @@
     const ok = make("button", { type: "submit", class: "cvOk" }, "OK");
     const cancel = make("button", { type: "button", class: "secondary cvCancel" }, "Cancel");
     form.append(make("h2", { id: "cvDlgTitle" }, "What type of interaction does this arrow represent?"),
-      make("p", { class: "hint" }, from + " → " + to), list, error, make("div", { class: "cvDlgBar" }));
+      make("p", { class: "hint" }, from + (port ? "." + port : "") + " → " + to), list, error, make("div", { class: "cvDlgBar" }));
     form.lastChild.append(ok, cancel);
     dialog.append(form);
     ok.disabled = true;
@@ -573,7 +626,7 @@
     list.addEventListener("change", refresh);
     try {
       const { text } = await post("/api/pipelines/text", { model: inst.model, baseText: "" });
-      const r = await post("/api/pipelines/edge-options", { text, from, to });
+      const r = await post("/api/pipelines/edge-options", { text, from, to, ...(port ? { port } : {}) });
       const item = (name, description, checked, disabled, note) => {
         const input = make("input", { type: "checkbox", value: name });
         input.checked = checked;
@@ -595,8 +648,8 @@
         ev.preventDefault();
         const names = boxes().filter((b) => b.checked).map((b) => b.value);
         const added = names.filter((n) => !r.current.includes(n));
-        if (pair) inst.layout = rememberAnchors(inst.layout, from, to, added, pair);
-        const fn = edit ? (m) => setInteractions(m, from, to, names) : (m) => addInteractions(m, from, to, names);
+        if (pair) inst.layout = rememberAnchors(inst.layout, from, to, added, pair, port);
+        const fn = edit ? (m) => setInteractions(m, from, to, names, port) : (m) => addInteractions(m, from, to, names, port);
         finish();
         applyChange(fn);
         refocus();
@@ -612,12 +665,15 @@
     const selected = inst.selection;
     if (ev.key === "Enter" && selected && selected.kind === "arrow" && ev.target.closest("[data-arrow]")) {
       ev.preventDefault();
-      openInteractionDialog(selected.from, selected.to);
+      openInteractionDialog(selected.from, selected.to, undefined, selected.port);
       return;
     }
-    if (ev.key === "c" && selected && selected.kind === "node" && !inst.readOnly && inst.model.nodes.length > 1) {
+    // "c" starts a plain edge. On a slot node, "p" starts a pass edge and "f" a fail edge.
+    const keyPort = { p: "pass", f: "fail" }[ev.key];
+    const slotKey = keyPort && selected && selected.kind === "node" && isSlot(inst.palette, inst.model.nodes.find((n) => n.id === selected.id));
+    if ((ev.key === "c" || slotKey) && selected && selected.kind === "node" && !inst.readOnly && inst.model.nodes.length > 1) {
       ev.preventDefault();
-      startKeyConnection(selected.id);
+      startKeyConnection(selected.id, slotKey ? keyPort : undefined);
       return;
     }
     if (ev.key === "Delete" || ev.key === "Backspace") { ev.preventDefault(); deleteSelection(); return; }
@@ -639,6 +695,7 @@
       const list = make("ul", { class: "cvPalList" });
       for (const type of group.types) {
         const item = make("button", { type: "button", class: "cvPalItem", draggable: "true", "data-type": type.name, title: type.description || "" }, type.name);
+        if (type.runner === "fragment") item.append(make("span", { class: "cvPalSub" }, "Repository fragments (generic slot)"));
         item.addEventListener("dragstart", (ev) => { ev.dataTransfer.setData(NODE_TYPE_MIME, type.name); ev.dataTransfer.effectAllowed = "copy"; });
         item.addEventListener("keydown", (ev) => {
           if (ev.key !== "Enter" && ev.key !== " ") return;

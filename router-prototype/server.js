@@ -807,7 +807,8 @@ function pipelinesApi(req, res, parts) {
         return sendErrors(400, [{ rule: "LOAD", message: e.message }]);
       }
       const { types, interactions } = catalogInputs(CATALOG);
-      const answer = edgeOptions({ pipeline, types, interactions, from: body.from, to: body.to });
+      const answer = edgeOptions({ pipeline, types, interactions, from: body.from, to: body.to,
+        port: typeof body.port === "string" ? body.port : undefined });
       if (answer.error) return json(res, 400, { error: answer.error });
       return json(res, 200, answer);
     }, MAX_BODY_BYTES);

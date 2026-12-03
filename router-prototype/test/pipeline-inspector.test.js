@@ -76,3 +76,15 @@ test("selectionExists finds a node and an arrow in the model", () => {
   assert.equal(ins.selectionExists({ kind: "arrow", from: "a", to: "b", interaction: "start" }, model()), true);
   assert.equal(ins.selectionExists({ kind: "arrow", from: "a", to: "b", interaction: "accept" }, model()), false);
 });
+
+test("renameNode keeps the port of an edge that leaves the renamed node", () => {
+  const m = { ...model(), edges: [{ from: "a", port: "pass", to: "b", interactions: ["report"] }] };
+  assert.deepEqual(ins.renameNode(m, "a", "slot").edges, [{ from: "slot", port: "pass", to: "b", interactions: ["report"] }]);
+});
+
+test("selectionExists tells a port arrow from a plain arrow", () => {
+  const m = { ...model(), edges: [{ from: "a", port: "fail", to: "b", interactions: ["report"] }] };
+  assert.equal(ins.selectionExists({ kind: "arrow", from: "a", port: "fail", to: "b", interaction: "report" }, m), true);
+  assert.equal(ins.selectionExists({ kind: "arrow", from: "a", to: "b", interaction: "report" }, m), false);
+  assert.equal(ins.selectionExists({ kind: "arrow", from: "a", port: "pass", to: "b", interaction: "report" }, m), false);
+});

@@ -159,7 +159,10 @@ test("inspector: pipeline panel, node panel, rename, text round trip, arrow pane
       + "pipelineCanvas.openInteractionDialog = (...args) => { window.__calls.push(args); }; pipelineInspector.show(window.__model, false)");
     await page.waitFor("!!" + arrowButton);
     await page.evaluate(arrowButton + ".click()");
-    assert.deepEqual(await page.evaluate("window.__calls"), [[shownArrow[0], shownArrow[1]]], "the stub gets the from node and the to node");
+    const calls = await page.evaluate("window.__calls");
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].slice(0, 2), [shownArrow[0], shownArrow[1]], "the stub gets the from node and the to node");
+    assert.equal(calls[0][2] == null && calls[0][3] == null, true, "a plain arrow has no anchor pair and no port");
     assert.equal(shownArrow[2].length > 0, true, "the panel shows the selected interaction");
     await page.evaluate("delete pipelineCanvas.openInteractionDialog; pipelineInspector.show(window.__model, false)");
     await page.waitFor("document.querySelector('#inspectorHost h2').textContent === 'Arrow' && !" + arrowButton);
