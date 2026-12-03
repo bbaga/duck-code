@@ -175,7 +175,7 @@ function createFragmentRuntime(deps) {
       } else if (workspace === "coordinator") {
         out = startFragmentPlanner(line, run, fragment, nodeId);
       } else if (workspace === "integration") {
-        out = createIntegration(line, nodeId, { fragmentRun: run.id });
+        out = createIntegration(line, nodeId, { ...inputs, fragmentRun: run.id });
       } else {
         return failFragment(line, run, fragment, `the node '${node.fragment.node}' has no workspace that can start`);
       }
