@@ -1656,6 +1656,8 @@ function workerClosed(line, worker, code, signal, workerRunOutput = new Invocati
   } else {
     failureWake(`WORKER STOPPED - '${worker.name}' (workerId ${worker.id}, session ${sid}) was stopped (user request or timeout). Decide whether to restart it with an updated prompt (new name) or to proceed.` + runOutputNote(report, "implementor run output") + failureNote);
   }
+  // A completed member whose result reached no one fails its fragment.
+  if (worker.fragmentRun) fragmentRuntime.memberSettled(line, worker);
   waitRuntime.checkAll(line);
   chain.drainPendingHandoffs(line);
   fragmentRuntime.drainPending(line);

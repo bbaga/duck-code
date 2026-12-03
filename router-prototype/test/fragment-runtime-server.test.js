@@ -62,6 +62,21 @@ edges:
   - repo-checks.pass -> planner: report
   - repo-checks.fail -> planner: report
 `;
+// The same line, but the chain starts the slot: the completion of backend-impl hands off to it.
+const CHAIN_PIPELINE = `name: fragchain
+description: A planner, an implementor and a fragment slot that the chain starts.
+start: planner
+nodes:
+  planner: { type: planner }
+  backend-impl: { type: backend-implementor }
+  repo-checks: { type: repo-fragment, checks: [backend-impl] }
+edges:
+  - planner -> backend-impl: start, feedback, accept
+  - backend-impl -> planner: report
+  - backend-impl -> repo-checks: handoff
+  - repo-checks.pass -> planner: report
+  - repo-checks.fail -> planner: report
+`;
 // A fake agent that must stay alive ends when its parent (the router) ends.
 const HOLD = 'while kill -0 "$PPID" 2>/dev/null; do sleep 1; done; exit 0';
 const FAKE_CLAUDE = `#!/bin/sh
@@ -133,8 +148,8 @@ async function stateOf(line) {
 }
 
 // Makes a line with the API. The seed adds the source implementor "impl" with a real worktree and one commit.
-async function makeLine(name, changedFile, url = src) {
-  const created = await call("POST", "/api/lines", { name, pipelineName: "fragtest", repos: [{ name: "app", url }] });
+async function makeLine(name, changedFile, url = src, pipelineName = "fragtest") {
+  const created = await call("POST", "/api/lines", { name, pipelineName, repos: [{ name: "app", url }] });
   assert.equal(created.status, 201, JSON.stringify(created.body));
   const line = { id: created.body.id, dir: path.join(linesDir, created.body.id), changedFile };
   line.clone = path.join(line.dir, "repos", "app");
@@ -174,6 +189,7 @@ test.before(async () => {
   fs.mkdirSync(bin);
   fs.mkdirSync(path.join(home, "pipelines"), { recursive: true });
   fs.writeFileSync(path.join(home, "pipelines", "fragtest.yaml"), PIPELINE);
+  fs.writeFileSync(path.join(home, "pipelines", "fragchain.yaml"), CHAIN_PIPELINE);
   fs.writeFileSync(path.join(bin, "claude"), FAKE_CLAUDE, { mode: 0o755 });
   for (const agent of ["vibe", "codex", "pi"]) {
     fs.writeFileSync(path.join(bin, agent), `#!/bin/sh\n${HOLD}\n`, { mode: 0o755 });
@@ -208,6 +224,7 @@ test.before(async () => {
   const entryNames = { scriptPass: "chk/a.txt", scriptFail: "chkf/a.txt", validator: "val/a.txt" };
   for (const [key, file] of Object.entries(entryNames)) lines[key] = await makeLine(key, file);
   lines.nested = await makeLine("nested", "apps/web/a.js", nestedSrc);
+  lines.chainScript = await makeLine("chainScript", "chk/b.txt", src, "fragchain");
   await stopRouter(router);
   for (const line of Object.values(lines)) seedSource(line);
   await start();
@@ -415,6 +432,19 @@ test("script-check entry FAIL: the report reaches the run and the fragment fails
   assert.equal((await startSlot(line)).status, 201);
   const run = await assertEntryEnded(line, "fail", "FAIL");
   assert.equal(run.fragments[0].status, "fail");
+});
+
+test("chain-started run, script-check entry PASS: the run completes and the planner gets its report", { timeout: 120_000 }, async () => {
+  const line = lines.chainScript;
+  setVerdict("PASS");
+  const feedback = await call("POST", `/api/protocol/lines/${line.id}/interactions/feedback`,
+    { instance: "i1", instructions: "Finish the change." });
+  assert.equal(feedback.status, 202, JSON.stringify(feedback.body));
+  const started = await until(runOf.bind(null, line), "the chain starts the slot", TURN_TRIES);
+  assert.equal(started.validationSource.auto, true);
+  const run = await assertEntryEnded(line, "pass", "PASS");
+  assert.equal(run.fragments[0].status, "pass");
+  assert.equal(run.fragments[0].reason, null);
 });
 
 test("validator entry that checks the parent: PASS reaches the run", { timeout: 90_000 }, async () => {
