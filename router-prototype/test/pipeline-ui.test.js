@@ -1441,3 +1441,72 @@ test("the default pipeline has no wait handoff and gives no choreography source"
     { id: "g1", role: "validator", kind: "integration", node: "integration", merged: ["i1"] }];
   for (const id of ["i1", "v1", "g1"]) assert.deepEqual(sourcesOf(id, workers, view), []);
 });
+
+// T9: repository fragment groups in the layout.
+const { fragmentLineGraph } = require("./fixtures/fragment-graph");
+const crypto = require("node:crypto");
+const FRAG_HASHES = { default: "7d39949468888d81", minimal: "dc806488981adce8", choreographed: "15db715facc65511" };
+const overlaps = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+const inside = (n, b) => n.x >= b.x && n.y >= b.y && n.x + n.width <= b.x + b.width && n.y + n.height <= b.y + b.height;
+
+test("T9 layout: a graph without groups lays out as before", () => {
+  for (const [name, hash] of Object.entries(FRAG_HASHES)) {
+    const text = JSON.stringify(layoutOf(name));
+    assert.equal(crypto.createHash("sha256").update(text).digest("hex").slice(0, 16), hash, name);
+    const view = { ...viewOf(resolvedBuiltIn(name)), fragmentGroups: [] };
+    assert.equal(JSON.stringify(pipelineUiModule.layoutGraph(view)), text, name + " with an empty list");
+  }
+});
+
+test("T9 layout: members are inside their boundary, nested groups inside the enclosing group", () => {
+  const g = pipelineUiModule.layoutGraph(fragmentLineGraph().view);
+  assert.equal(g.boundaries.length, 3);
+  const byScope = Object.fromEntries(g.boundaries.map((b) => [b.scope, b]));
+  const members = g.nodes.filter((n) => n.fragment && !n.hasGroups);
+  assert.equal(members.length, 6);
+  for (const n of members) assert.ok(inside(n, byScope[n.scope]), n.id);
+  const nested = g.boundaries.find((b) => b.parentScope);
+  assert.ok(inside(nested, byScope[nested.parentScope]));
+  assert.ok(nested.y > byScope[nested.parentScope].y);
+});
+
+test("T9 layout: no group overlaps a main node, and two groups of a slot stack", () => {
+  const g = pipelineUiModule.layoutGraph(fragmentLineGraph().view);
+  const main = g.nodes.filter((n) => !n.fragment && !n.hasGroups);
+  const top = g.boundaries.filter((b) => !b.parentScope);
+  for (const b of g.boundaries) for (const n of main) assert.equal(overlaps(b, n), false, n.id);
+  assert.equal(top.length, 2);
+  assert.ok(top[0].y + top[0].height <= top[1].y);
+  assert.equal(top[0].x, top[1].x);
+  assert.ok(top[0].header.startsWith("external · app · ") && top[0].scopeText === "scope: whole repo");
+  assert.equal(top[1].scopeText, "scope: tools/");
+  const planner = g.nodes.find((n) => n.id === top[0].planner);
+  assert.ok(g.nodes.filter((n) => n.scope === top[0].scope && n !== planner).every((n) => n.x > planner.x));
+  assert.deepEqual(g.edges.filter((e) => e && e.port === undefined).map((e) => e.label).filter((l) => l === "pass" || l === "fail").sort(), ["fail", "pass"]);
+  assert.ok(g.edges.some((e) => e && e.parent && e.points.at(-1)[0] === top[0].x + top[0].width));
+});
+
+test("T9 layout: a slot without groups is one node with the none-detected note", () => {
+  const { graph } = fragmentLineGraph();
+  const bare = { ...graph, nodes: Object.fromEntries(Object.entries(graph.nodes).filter(([, n]) => !n.fragment)),
+    edges: graph.edges.filter((e) => e.fragmentScope === undefined) };
+  delete bare.fragmentGroups;
+  const g = pipelineUiModule.layoutGraph(viewOf(bare));
+  assert.equal(g.boundaries, undefined);
+  const slot = g.nodes.find((n) => n.id === "slot");
+  assert.equal(slot.noFragments, true);
+  for (const n of g.nodes) if (n !== slot) assert.equal(overlaps(slot, n), false, n.id);
+});
+
+test("T9 member states and settings rows of fragment nodes", () => {
+  const states = pipelineUiModule.fragmentMemberStates([
+    { id: "a", node: "x", status: "running" }, { id: "b", node: "y", status: "completed", verdict: "fail" },
+    { id: "c", node: "other", status: "running", reworkRounds: { x: 2 } }], ["x", "y"]);
+  assert.deepEqual(states, { x: { state: "running", rounds: 2, text: "running · rework 2" }, y: { state: "failed", rounds: 0, text: "fail" } });
+  const rows = pipelineUiModule.nodeRowsFromGraphView(fragmentLineGraph().view).filter((r) => r.group);
+  assert.equal(rows[0].groupTitle, "app · lead");
+  assert.equal(rows[0].title.startsWith("lead ("), true);
+  assert.deepEqual(pipelineUiModule.inheritedTags({}), []);
+  assert.deepEqual(pipelineUiModule.inheritedTags({ inherited: "parent" }), ["parent"]);
+  assert.deepEqual(pipelineUiModule.inheritedTags({ inherited: { model: "fragment" } }), ["model: fragment"]);
+});
