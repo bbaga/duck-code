@@ -127,13 +127,16 @@ test("an implementor entry gets the base, the name, the header and the ticket", 
 });
 
 test("a checker entry that checks the parent targets the source", () => {
-  const ctx = setup();
-  start(ctx);
-  const call = ctx.calls.checker[0];
-  assert.equal(call.nodeId, "slot--app--web--lint");
-  assert.equal(call.target, ctx.source);
-  assert.notEqual(call.fields.source.auto, true, "an entry is not a stage member: no auto");
-  assert.equal(call.fields.source.workerId, "src");
+  for (const auto of [false, true]) {
+    const ctx = setup();
+    const run = ctx.runtime.createFragmentRun(ctx.line, "slot", ctx.source, { source: { auto } }).worker;
+    assert.equal(run.validationSource.auto, auto);
+    const call = ctx.calls.checker[0];
+    assert.equal(call.nodeId, "slot--app--web--lint");
+    assert.equal(call.target, ctx.source);
+    assert.equal("auto" in call.fields.source, false, `an entry is not a stage member: no auto (run auto ${auto})`);
+    assert.equal(call.fields.source.workerId, "src");
+  }
 });
 
 test("two entries: the fragment ends after both final results", () => {
@@ -205,6 +208,36 @@ test("a member that ended after its final result changes nothing", () => {
   a.status = "stopped";
   ctx.runtime.memberEnded(ctx.line, a);
   assert.equal(run.fragments.web.reason, null);
+});
+
+test("memberSettled fails a fragment only for a completed member whose result reached no one", () => {
+  const cases = [
+    { name: "a report that went nowhere", node: "lint", reason: "lint completed without a result" },
+    { name: "a final result", node: "lint", prepare: (ctx, run, m) => deliver(ctx, run, m, "pass") },
+    { name: "a handoff carries the result on", node: "docs" },
+    { name: "a stage checker reports to its stage", node: "lint",
+      prepare: (ctx, run, m) => { m.validationSource = { auto: true }; } },
+    { name: "a member that did not complete", node: "lint", status: "failed" },
+    { name: "a planner fragment", fragments: [lead], node: "lead" },
+  ];
+  for (const c of cases) {
+    const ctx = setup(c.fragments ? { fragments: c.fragments } : {});
+    const run = start(ctx);
+    const fragment = Object.values(run.fragments)[0];
+    const m = fragment.members.map((id) => member(ctx, id)).find((w) => w.fragmentNode === c.node);
+    assert.ok(m, c.name);
+    if (c.prepare) c.prepare(ctx, run, m);
+    const before = fragment.status;
+    m.status = c.status || "completed";
+    ctx.runtime.memberSettled(ctx.line, m);
+    if (c.reason) {
+      assert.equal(fragment.status, "fail", c.name);
+      assert.equal(fragment.reason, c.reason, c.name);
+    } else {
+      assert.equal(fragment.status, before, c.name);
+      assert.equal(fragment.reason, null, c.name);
+    }
+  }
 });
 
 test("coordinator entry: a planner error fails, and conclude ends the fragment", () => {

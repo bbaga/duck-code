@@ -9,6 +9,8 @@ const crypto = require("node:crypto");
 const { applicableFragments } = require("./repo-fragments");
 const { reportForValidation } = require("./handoff");
 const { implementorBranchName } = require("./spawn-plan");
+const { routeCompletion } = require("./choreography");
+const { outcomeOf } = require("./report-interaction");
 
 const RESULT_TAIL = 4000;
 const FRAGMENT_STATUSES = ["running", "pass", "fail"];
@@ -186,7 +188,8 @@ function createFragmentRuntime(deps) {
         // so that its completion reaches this run. The source has no "auto": an entry is not a stage member,
         // so the chain runtime must route its result as a normal run (the report goes to the starter).
         // A validator entry needs the report of the work that it checks: the source, or a member of this run.
-        out = createSourceChecker(line, nodeId, target, { ...inputs, source: { ...run.validationSource },
+        const { auto, ...entrySource } = run.validationSource;
+        out = createSourceChecker(line, nodeId, target, { ...inputs, source: entrySource,
           report: reportForValidation(null, target.lastRunText), memberFields });
       } else if (workspace === "coordinator") {
         out = startFragmentPlanner(line, run, fragment, nodeId);
@@ -376,6 +379,24 @@ function createFragmentRuntime(deps) {
     finishIfDone(line, run);
   }
 
+  // A member completed and the router routed its result. A result that went nowhere fails the fragment,
+  // so that a lost result shows as FAIL and not as a run that never ends. A stage checker reports to its
+  // stage, and a handoff or an arrive carries the result on: their ends are not final.
+  function memberSettled(line, member) {
+    const run = line.workers.get(member.fragmentRun);
+    if (!run || run.runner !== "fragment" || run.status !== "running" || member.status !== "completed") return;
+    const fragment = fragmentOf(run, member);
+    if (!fragment || fragment.status !== "running" || hasPlanner(line, run, fragment)) return;
+    if (member.validationSource && member.validationSource.auto === true) return;
+    if (fragment.results.some((r) => r.from === member.id && r.final)) return;
+    if (line.graph && line.graph.nodes && line.graph.nodes[member.node]) {
+      const { actions } = routeCompletion({ graph: line.graph, worker: member, outcome: outcomeOf(line.graph, member, false) });
+      if (actions.some((a) => a.kind === "handoff" || a.kind === "arrive")) return;
+    }
+    failFragment(line, run, fragment, `${member.fragmentNode || member.node} completed without a result`);
+    finishIfDone(line, run);
+  }
+
   // After a restart no member has a process. The load already set its running status to stopped.
   // A running fragment with a member that has no final result cannot end: it fails.
   function recoverAfterLoad(line) {
@@ -408,7 +429,7 @@ function createFragmentRuntime(deps) {
     if (!out || !out.ok) failFragment(line, run, fragment, (out && out.error) || "the fragment planner did not resume");
   }
 
-  return { createFragmentRun, drainPending, receive, concludeFragment, memberEnded, stop, reportText, recoverAfterLoad,
+  return { createFragmentRun, drainPending, receive, concludeFragment, memberEnded, memberSettled, stop, reportText, recoverAfterLoad,
     memberFieldsFor, adoptMember };
 }
 

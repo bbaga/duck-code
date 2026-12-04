@@ -981,9 +981,19 @@
     const unplaced = [];
     const lanable = [];
     const mergers = [];
+    const workerById = new Map(list.map((w) => [w.id, w]));
+    // A member of a repository fragment has no graph column: it stands one column after its starter.
+    const columnOf = (worker, seen = new Set()) => {
+      const column = graphColumnOf(worker, graph);
+      const starter = workerById.get(worker.startedBy);
+      if (column !== null || !starter || seen.has(starter.id)) return column;
+      seen.add(worker.id);
+      const base = columnOf(starter, seen);
+      return base === null ? null : base + 1;
+    };
     for (const worker of list) {
       if (shouldHideValidator(worker, hideFailed)) continue;
-      const column = graphColumnOf(worker, graph);
+      const column = columnOf(worker);
       const entry = { worker, column, row: 0, lane: null };
       if (column === null) unplaced.push(entry);
       else if (mergedIds.has(worker.id)) mergers.push(entry);
@@ -1022,6 +1032,7 @@
       (anchor >= 0 ? lanes[anchor].block : tail).push(entry);
     }
     // Entries of one column stack in rows, oldest first. Blocks have one empty row between them.
+    // A member stands no higher than its starter, and the next siblings of the starter go below it.
     let row = 0;
     let first = true;
     const place = (entries) => {
@@ -1029,10 +1040,15 @@
       first = false;
       const start = row;
       const counts = new Map();
+      const placedHere = new Map(entries.map((e) => [e.worker.id, e]));
       for (const entry of entries) {
-        const n = counts.get(entry.column) || 0;
+        const starter = placedHere.get(entry.worker.startedBy);
+        const n = Math.max(counts.get(entry.column) || 0, starter ? starter.row - start : 0);
         entry.row = start + n;
         counts.set(entry.column, n + 1);
+        for (let up = starter, hops = 0; up && hops < entries.length; up = placedHere.get(up.worker.startedBy), hops++) {
+          counts.set(up.column, Math.max(counts.get(up.column) || 0, n + 1));
+        }
       }
       const size = Math.max(0, ...counts.values());
       row += size;
