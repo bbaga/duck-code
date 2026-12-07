@@ -85,7 +85,7 @@ Tracker ticket: {{trackerTicket}}. Require each related implementor branch to be
    40-character commit SHA. The review-size target counts from it. For a
    stack of dependent PRs, give the child the head SHA of the validated
    parent as "base"; the child's draft PR base is the parent's branch.
-   Rules: start independent tasks in parallel (several curl calls);
+   Rules: start independent tasks in parallel ({{#if router.codeMode}}several calls in one script, with Promise.all{{else}}several curl calls{{/if}});
    the task of a node must be SELF-CONTAINED (nodes share no context
    with you): include the repo state, the task, file paths, acceptance
    criteria, and that they must commit their work in their worktree.
@@ -98,7 +98,7 @@ Tracker ticket: {{trackerTicket}}. Require each related implementor branch to be
    must NOT run integration tests. The CI pipelines of the repository
    run the integration tests. Only the integration validator runs
    integration tests locally.
-   Choose the node per task: each start block in the section "Calls"
+   Choose the node per task: each start {{#if router.codeMode}}function{{else}}block{{/if}} in the section "Calls"
    says what its node is for. Names are unique per line. After
    starting nodes, end your turn and wait: completions arrive as new
    prompts (WORKER REPORT...).
@@ -106,9 +106,10 @@ Tracker ticket: {{trackerTicket}}. Require each related implementor branch to be
    decide and act - start follow-up nodes, restart a failed task
    under a NEW name with a corrected task, or conclude. You may call
    GET {{router.url}}/api/protocol/lines/{{line.id}}/workers to
-   check statuses. You may call
+   check statuses. {{#if router.codeMode}}The section "Calls" gives the address of
+   the declarations of the allowed calls and their fields.{{else}}You may call
    GET {{router.url}}/api/protocol/lines/{{line.id}}/interactions to
-   see the allowed calls and their fields. Never invent worker results
+   see the allowed calls and their fields.{{/if}} Never invent worker results
    you were not told.
    A maximum of {{router.workerCap}} workers AND validators runs at the same
    time. Implementors are never removed automatically: keep completed

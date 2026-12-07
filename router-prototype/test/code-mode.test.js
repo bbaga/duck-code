@@ -63,6 +63,26 @@ test("in code mode the calls section holds the declarations and one execute comm
   assert.equal(s, codeSection(graph, "planner", "http://localhost:7788/api/protocol/lines/line-1/code"));
 });
 
+test("the planner template follows the mode of the calls", { skip: tsboxInstalled ? false : "needs @bbaga/tsbox" }, () => {
+  const { buildPrompt, plannerRouterValues } = require("../prompt-builder");
+  const line = { id: "line-1", name: "Alpha" };
+  const prompt = (codeMode) => buildPrompt(graph, graph.start,
+    plannerRouterValues({ line, nodeId: graph.start, port: 7788, workerCap: 8, graph, codeMode }), { task: "Build it." });
+  const code = prompt(true);
+  assert.ok(code.includes("start independent tasks in parallel (several calls in one script, with Promise.all);"));
+  assert.ok(code.includes('each start function in the section "Calls"'));
+  assert.ok(code.includes('The section "Calls" gives the address of\n   the declarations of the allowed calls and their fields.'));
+  assert.ok(code.includes("/api/protocol/lines/line-1/code/execute"));
+  for (const old of ["several curl calls", "each start block", "/api/protocol/lines/line-1/interactions"]) {
+    assert.ok(!code.includes(old), `code mode still says: ${old}`);
+  }
+  const curl = prompt(false);
+  assert.ok(curl.includes("start independent tasks in parallel (several curl calls);"));
+  assert.ok(curl.includes('each start block in the section "Calls"'));
+  assert.ok(curl.includes("GET http://localhost:7788/api/protocol/lines/line-1/interactions to\n   see the allowed calls and their fields."));
+  assert.ok(!curl.includes("/code/"));
+});
+
 test("a node that is not a coordinator gets no calls section in either mode", () => {
   for (const mode of [true, false]) {
     assert.equal(protocolSection(graph, "backend-impl", "http://x", "l", { codeMode: mode }), "");

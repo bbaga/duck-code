@@ -831,7 +831,7 @@ interaction with target `source`, or an `arrive` interaction.
 
 **Router variables and caller fields.** The router fills these and never
 accepts them from a caller: `line.*`, `node.*`, `instance.*`, `from.*`,
-`repo.url`, `repo.name`, `router.url`, `router.workerCap`, `source.name`,
+`repo.url`, `repo.name`, `router.url`, `router.workerCap`, `router.codeMode`, `source.name`,
 `source.id`, `source.report`, `source.harness`, `source.session`, `report`,
 `outcome`, `outcome.*`, `integration.*`, `protocol`, `pipeline.*`. Every other `{{name}}` is
 a **caller field**: the caller supplies it, and it must be declared.

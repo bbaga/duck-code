@@ -2,7 +2,7 @@
 
 const ROUTER_VARIABLES = [
   "line.*", "node.*", "instance.*", "from.*",
-  "repo.url", "repo.name", "router.url", "router.workerCap",
+  "repo.url", "repo.name", "router.url", "router.workerCap", "router.codeMode",
   "source.name", "source.report", "source.id", "source.harness", "source.session",
   "source.changesetWarning", "report", "outcome", "outcome.*",
   "integration.*", "protocol", "pipeline.*",

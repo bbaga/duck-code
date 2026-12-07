@@ -318,14 +318,17 @@ function repoFragmentsSection(graph, repoFragments) {
   return out.join("\n");
 }
 
-function plannerRouterValues({ line, nodeId, port, workerCap, graph }) {
+// router.codeMode tells the template whether the calls are curl commands or
+// functions in a script (code-mode.js); protocolSection gets the same value.
+function plannerRouterValues({ line, nodeId, port, workerCap, graph, codeMode = codeModeEnabled() }) {
   if (!graph) throw new Error("plannerRouterValues needs the graph of the line");
   const router = routerUrl(port);
+  const code = Boolean(codeMode && tsboxInstalled());
   return {
     line: lineValues(line),
     node: { id: nodeId },
-    router: { ...router, workerCap },
-    protocol: [protocolSection(graph, nodeId, router.url, line.id), repoFragmentsSection(graph, line.repoFragments)]
+    router: { ...router, workerCap, codeMode: code },
+    protocol: [protocolSection(graph, nodeId, router.url, line.id, { codeMode: code }), repoFragmentsSection(graph, line.repoFragments)]
       .filter(Boolean).join("\n\n"),
     pipeline: { has: pipelineCapabilities(graph) },
   };
@@ -333,15 +336,16 @@ function plannerRouterValues({ line, nodeId, port, workerCap, graph }) {
 
 // The router values of a fragment planner: like the line planner, but its calls go to its own instance
 // path, and it gets no list of repository fragments.
-function fragmentPlannerRouterValues({ line, nodeId, port, workerCap, graph, instanceId }) {
+function fragmentPlannerRouterValues({ line, nodeId, port, workerCap, graph, instanceId, codeMode = codeModeEnabled() }) {
   if (!graph) throw new Error("fragmentPlannerRouterValues needs the graph of the line");
   if (!instanceId) throw new Error("fragmentPlannerRouterValues needs the instance id");
   const router = routerUrl(port);
+  const code = Boolean(codeMode && tsboxInstalled());
   return {
     line: lineValues(line),
     node: { id: nodeId },
-    router: { ...router, workerCap },
-    protocol: protocolSection(graph, nodeId, router.url, line.id, { instanceId }),
+    router: { ...router, workerCap, codeMode: code },
+    protocol: protocolSection(graph, nodeId, router.url, line.id, { instanceId, codeMode: code }),
     pipeline: { has: pipelineCapabilities(graph, scopeOf(graph, nodeId)) },
   };
 }
