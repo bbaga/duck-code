@@ -44,9 +44,8 @@ function goes through the same checks as `POST .../interactions/<name>`.
 The planner prompt then lists the TypeScript declarations and one command to
 run a script; several calls can go in one script.
 
-Code mode is on when the optional `@bbaga/tsbox` package is installed (a
-normal `npm ci` installs it when you can read the repository) and the engine
-is configured:
+Code mode is on when the optional `@bbaga/tsbox` package is installed
+(`npm ci` installs tsbox-node v0.1.0) and the engine is configured:
 
 ```
 TSBOX_ENGINE_PATH=/path/to/tsbox-engine.wasm TSBOX_ENGINE_SHA256=<sha256> node server.js
