@@ -1,5 +1,8 @@
 "use strict";
 
+// These tests check the curl calls of the prompts; code mode (code-mode.js) has its own tests.
+process.env.ROUTER_CODE_MODE = "0";
+
 // The fragment planner through a real router. The lines are made with the API, then the source implementor
 // is seeded in line.json (as in fragment-runtime-server.test.js). The `claude` binary is a fake. A fake run in
 // a folder under "fragments" is a fragment planner: it logs its arguments and acts as FAKE_MODE_FILE says

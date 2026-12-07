@@ -1,5 +1,8 @@
 "use strict";
 
+// These tests check the curl calls of the prompts; code mode (code-mode.js) has its own tests.
+process.env.ROUTER_CODE_MODE = "0";
+
 // D7: a plugin pipeline end to end through a real router. The plugin folder
 // (test/fixtures/plugins) is copied to a temp DUCK_HOME. Every harness binary
 // is a fake script: it logs its arguments, prints the text of the file named

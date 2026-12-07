@@ -12,6 +12,7 @@ const { pipelineCapabilities, scopeOf } = require("./line-graph");
 const { stageOf, maxRoundsOf } = require("./choreography");
 const { fragmentSummary } = require("./repo-fragments");
 const { scopedGraph, defaultsPromptOf } = require("./graph-scope");
+const { codeModeEnabled, tsboxInstalled, codeSection } = require("./code-mode");
 
 function has(obj, key) {
   return obj !== null && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key);
@@ -147,7 +148,10 @@ function integrationRouterValues({ line, nodeId, workerId, workerName, manifest,
 // GET /api/protocol/lines/:id/interactions, so it lists the fields the router enforces.
 // With options.instanceId the section is for a fragment planner: the calls go to the instance path, the
 // plan approval rule does not apply, and only the nodes of the fragment of the caller show.
-function protocolSection(resolved, nodeId, routerUrl, lineId, { instanceId } = {}) {
+// In code mode (see code-mode.js) the calls are TypeScript functions run in a
+// script on the router instead of curl commands; options.codeMode overrides
+// the default, which is on when tsbox and its engine are available.
+function protocolSection(resolved, nodeId, routerUrl, lineId, { instanceId, codeMode = codeModeEnabled() } = {}) {
   if (!resolved || !has(resolved.nodes, nodeId)) throw new Error(`unknown node '${nodeId}'`);
   const node = resolved.nodes[nodeId];
   const type = has(resolved.types, node.type) ? resolved.types[node.type] : undefined;
@@ -166,40 +170,47 @@ function protocolSection(resolved, nodeId, routerUrl, lineId, { instanceId } = {
     out.push("No call is allowed for this node. Do not start or change other nodes.");
     return out.join("\n");
   }
-  out.push([
-    "Use only the calls in this list.",
-    "Each call is a curl command. Replace each <value> with a real value.",
-    "Fill every required field. Add an optional field only when you need it. Do not add other fields.",
-    "If the router answers 400, read the lists \"missing\", \"invalid\" and \"unexpected\". Fix the call. Send it again.",
-    ...(instanceId ? [] : ["If the router answers 409 \"plan not approved\", stop and wait for PLAN APPROVED."]),
-  ].join("\n"));
-  for (const interaction of interactions) {
-    for (const target of interaction.to) {
-      const targetType = resolved.types[resolved.nodes[target.node].type];
-      const toStarter = instanceId && interaction.target === "starter";
-      const lines = [toStarter ? `### ${interaction.name}` : `### ${interaction.name}: node '${target.node}'`];
-      if (!toStarter && targetType && targetType.description) {
-        lines.push(`Node '${target.node}': ${targetType.description}`);
+  if (codeMode && tsboxInstalled()) {
+    const codeBase = instanceId
+      ? `${routerUrl}/api/protocol/lines/${lineId}/instances/${instanceId}/code`
+      : `${routerUrl}/api/protocol/lines/${lineId}/code`;
+    out.splice(0, out.length, codeSection(resolved, nodeId, codeBase, { instanceId }));
+  } else {
+    out.push([
+      "Use only the calls in this list.",
+      "Each call is a curl command. Replace each <value> with a real value.",
+      "Fill every required field. Add an optional field only when you need it. Do not add other fields.",
+      "If the router answers 400, read the lists \"missing\", \"invalid\" and \"unexpected\". Fix the call. Send it again.",
+      ...(instanceId ? [] : ["If the router answers 409 \"plan not approved\", stop and wait for PLAN APPROVED."]),
+    ].join("\n"));
+    for (const interaction of interactions) {
+      for (const target of interaction.to) {
+        const targetType = resolved.types[resolved.nodes[target.node].type];
+        const toStarter = instanceId && interaction.target === "starter";
+        const lines = [toStarter ? `### ${interaction.name}` : `### ${interaction.name}: node '${target.node}'`];
+        if (!toStarter && targetType && targetType.description) {
+          lines.push(`Node '${target.node}': ${targetType.description}`);
+        }
+        lines.push(interaction.description);
+        if (interaction.target === "chosen") {
+          lines.push(`Use this call only for an instance of node '${target.node}'. Put its id in the field "instance".`);
+        }
+        lines.push("Run this call:");
+        const payload = [];
+        if (interaction.target !== "chosen" && !toStarter) payload.push(`"to":"${target.node}"`);
+        for (const [field, info] of Object.entries(target.fields)) {
+          if (/optional$/.test(info.expected)) continue;
+          payload.push(`${JSON.stringify(field)}:"<${field}>"`);
+        }
+        lines.push(`curl -s -X POST ${callBase}/${interaction.name} \\`);
+        lines.push("  -H 'Content-Type: application/json' \\");
+        lines.push(`  -d '{${payload.join(",")}}'`);
+        lines.push("Fields:");
+        for (const [field, info] of Object.entries(target.fields)) {
+          lines.push(`- ${field} (${info.expected}): ${info.description}`);
+        }
+        out.push(lines.join("\n"));
       }
-      lines.push(interaction.description);
-      if (interaction.target === "chosen") {
-        lines.push(`Use this call only for an instance of node '${target.node}'. Put its id in the field "instance".`);
-      }
-      lines.push("Run this call:");
-      const payload = [];
-      if (interaction.target !== "chosen" && !toStarter) payload.push(`"to":"${target.node}"`);
-      for (const [field, info] of Object.entries(target.fields)) {
-        if (/optional$/.test(info.expected)) continue;
-        payload.push(`${JSON.stringify(field)}:"<${field}>"`);
-      }
-      lines.push(`curl -s -X POST ${callBase}/${interaction.name} \\`);
-      lines.push("  -H 'Content-Type: application/json' \\");
-      lines.push(`  -d '{${payload.join(",")}}'`);
-      lines.push("Fields:");
-      for (const [field, info] of Object.entries(target.fields)) {
-        lines.push(`- ${field} (${info.expected}): ${info.description}`);
-      }
-      out.push(lines.join("\n"));
     }
   }
   const gates = gateLines(resolved, scope);
