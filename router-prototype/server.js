@@ -59,7 +59,7 @@ const { recordedPlannerRequest, sourceIdentity, plannerRequest, interactionRepor
   retryPlannerRequest, serializePlannerRequests,
   restorePlannerRequests, serializePlannerRequest, restoreKnownNoticeIds,
   queuedUserPromptProjection, writeFileDurable, enqueuePlannerRequest, submitPrompt,
-  cancelQueuedUserPrompt } = require("./planner-request");
+  cancelQueuedUserPrompt, promoteQueuedUserPrompt } = require("./planner-request");
 const { scopeFields, scopeSummary } = require("./scope-fields");
 const { render: renderTemplate } = require("./template");
 const { REPO_NAME, sanitizeRepoName, repoNameFromUrl, repoIdentity, adoptLegacyWorkdir,
@@ -2939,12 +2939,58 @@ const routeRequest = (req, res) => {
       stateEpoch: state.stateEpoch, stateRevision: state.stateRevision });
   }
 
+  if (req.method === "POST" && parts[0] === "api" && parts[1] === "lines"
+    && parts[3] === "prompts" && parts[5] === "send-now" && parts.length === 6) {
+    const line = lines.get(parts[2]);
+    if (!line) return json(res, 404, { error: "no such line" });
+    if (line.compacting) return json(res, 409, { error: "the planner is compacting - retry when it is idle" });
+    const result = promoteQueuedUserPrompt(line, parts[4]);
+    if (result.status === "unknown") return json(res, 404, { error: "unknown prompt request" });
+    if (result.status === "internal") return json(res, 409, { error: "prompt request is internal" });
+    if (result.status === "active") return json(res, 409, { error: "prompt request is active" });
+    if (!saveLine(line)) {
+      // Undo the promotion: out of index 0, back to the old index.
+      line.queue.splice(result.index, 0, line.queue.shift());
+      return json(res, 500, { error: "could not save the prompt promotion" });
+    }
+    // Stop the active run so the promoted prompt is delivered next. A run
+    // that is already stopping needs no second signal; an idle line is
+    // pumped so the promoted prompt starts at once.
+    const run = line.activePlannerRun;
+    let stopped = false;
+    let runId = null;
+    if (line.status === "running" && run) {
+      runId = run.runId;
+      if (!run.intentionalStop) stopped = stopPlannerRun(line, run.runId).ok === true;
+    } else {
+      pump(line);
+    }
+    const state = dashboardStateForLine(line);
+    broadcast(line, "state", state);
+    return json(res, 202, { stopped, runId, queuedUserPrompts: state.queuedUserPrompts,
+      stateEpoch: state.stateEpoch, stateRevision: state.stateRevision });
+  }
+
   if (req.method === "POST" && parts[0] === "api" && parts[1] === "lines" && parts[3] === "prompts") {
     const line = lines.get(parts[2]);
     if (!line) return json(res, 404, { error: "no such line" });
     readBody(req, res, (err, body) => {
       if (err || !body || typeof body.text !== "string" || !body.text.trim()) {
         return json(res, 400, { error: "expected {text}" });
+      }
+      if (body.sendNow !== undefined && typeof body.sendNow !== "boolean") {
+        return json(res, 400, { error: "sendNow must be a boolean" });
+      }
+      // Send-now delivers the new prompt right after the active run stops,
+      // so it only makes sense on a running line that is not already stopping.
+      if (body.sendNow === true) {
+        if (line.compacting) return json(res, 409, { error: "the planner is compacting - retry when it is idle" });
+        if (line.status !== "running") {
+          return json(res, 409, { error: "the planner is idle - send the prompt without sendNow" });
+        }
+        if (line.activePlannerRun && line.activePlannerRun.intentionalStop) {
+          return json(res, 409, { error: "the planner run is already stopping" });
+        }
       }
       let text = body.text;
       let kind = "plain";
@@ -2969,8 +3015,10 @@ const routeRequest = (req, res) => {
         } catch {}
       }
       const request = plannerRequest(text, null, body.text);
+      const sendNow = body.sendNow === true;
       const out = submitPrompt(line, request, {
         wasStarted, save: saveLine, pump,
+        front: sendNow,
         onQueued: () => {
           slog("info", "line.prompt", { lineId: line.id, kind, chars: text.length,
             prompt: preview(body.text, 2000) });
@@ -2986,6 +3034,12 @@ const routeRequest = (req, res) => {
         broadcast(line, "entry", entry);
       }
       if (out.status === 202) Object.assign(out.body, { requestId: request.id }, currentStateStamp(line));
+      if (out.status === 202 && sendNow) {
+        // The queued request sits at the front; stop the active run so the
+        // close handler pumps it next.
+        const stop = stopPlannerRun(line, line.activePlannerRun.runId);
+        Object.assign(out.body, { stopped: stop.ok === true, runId: stop.ok ? stop.runId : null });
+      }
       json(res, out.status, out.body);
       // The first prompt (with the brief) is queued: deliver held registry notices behind it.
       if (out.status === 202 && kind === "initial") registryDeliver();
