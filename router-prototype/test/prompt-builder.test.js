@@ -1,5 +1,8 @@
 "use strict";
 
+// These tests check the curl calls of the prompts; code mode (code-mode.js) has its own tests.
+process.env.ROUTER_CODE_MODE = "0";
+
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");

@@ -282,6 +282,15 @@ const { wrapPlannerTurn } = require("./planner-turn");
 const lines = new Map();
 const { buildPrompt, buildPromptParts, workerRouterValues, validatorRouterValues, integrationRouterValues,
   plannerRouterValues, fragmentPlannerRouterValues, protocolSection, repoFragmentsSection } = require("./prompt-builder");
+const { CodeEndpoints } = require("./code-mode");
+
+// Code mode (code-mode.js): the protocol calls as tsbox functions. Every call
+// goes through runInteraction, exactly like POST .../interactions/<name>.
+const codeEndpoints = new CodeEndpoints({
+  invokeFor: (caller) => (rawBody, name) => runInteraction(caller.line, {
+    callerNode: caller.nodeId, callerWorker: caller.worker, name, rawBody,
+  }),
+});
 
 // The planner prompt. A line with a graph builds it from the template of the
 // start node (task B4). A line without a graph is an error.
@@ -3018,6 +3027,7 @@ const routeRequest = (req, res) => {
     const line = lines.get(parts[2]);
     if (!line) return json(res, 404, { error: "no such line" });
     line.deleted = true;
+    codeEndpoints.forget(line.id);
     line.queue.length = 0;
     const runningWorkers = [...line.workers.values()].filter((w) => w.child).length;
     if (line.child) {
@@ -3408,6 +3418,39 @@ const routeRequest = (req, res) => {
     if (!worker) return json(res, 404, { error: "no such worker" });
     releaseUiSlot(worker.id);
     return json(res, 202, { released: true });
+  }
+
+  // Code mode: the line planner's calls at /api/protocol/lines/:id/code/*, a
+  // fragment planner's at /api/protocol/lines/:id/instances/:iid/code/*.
+  // The caller is identified by the path, as for the interaction routes.
+  if (parts[0] === "api" && parts[1] === "protocol" && parts[2] === "lines"
+    && (parts[4] === "code" || (parts[4] === "instances" && parts[6] === "code"))) {
+    const line = lines.get(parts[3]);
+    if (!line) return json(res, 404, { error: "no such line" });
+    if (!line.graph) return json(res, 404, { error: "this line has no pipeline" });
+    const lineGone = () => line.deleted || lines.get(line.id) !== line;
+    if (parts[4] === "code") {
+      const check = () => (lineGone() ? { status: 404, error: "no such line" } : null);
+      codeEndpoints.handle(req, res, `/api/protocol/lines/${line.id}/code`,
+        { line, nodeId: line.graph.start, worker: null, check });
+      return;
+    }
+    const planner = line.workers.get(parts[5]);
+    if (!planner) return json(res, 404, { error: `no such instance: '${parts[5]}'` });
+    // The state is read again for every request and every call.
+    const check = () => {
+      if (lineGone()) return { status: 404, error: "no such line" };
+      if (!(planner.status === "running" || planner.child) || !fragmentOfPlanner(line, planner)
+        || !has(line.graph.nodes, planner.node)) {
+        return { status: 403, error: "the caller is not a running fragment planner of this line" };
+      }
+      return null;
+    };
+    const refused = check();
+    if (refused) return json(res, refused.status, { error: refused.error });
+    codeEndpoints.handle(req, res, `/api/protocol/lines/${line.id}/instances/${planner.id}/code`,
+      { line, nodeId: planner.node, worker: planner, instanceId: planner.id, check });
+    return;
   }
 
   if (req.method === "GET" && parts[0] === "api" && parts[1] === "protocol" && parts[2] === "lines"
@@ -3868,6 +3911,7 @@ setInterval(() => {
 function shutdown() {
   slog("info", "server.shutdown", { lines: lines.size });
   dashboardLive.close();
+  codeEndpoints.close();
   for (const line of lines.values()) {
     if (line.child) line.child.kill("SIGTERM");
     for (const w of line.workers.values()) if (w.child) w.child.kill("SIGTERM");

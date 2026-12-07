@@ -33,6 +33,34 @@ router pins each vibe session to its role's model via
 `VIBE_ACTIVE_MODEL` in the spawn environment; planner runs inherit the ambient
 config. Requires Node >= 18 and the `vibe` CLI on PATH.
 
+## Code mode
+
+With code mode, the planner makes its protocol calls by running a short
+TypeScript script on the router instead of one `curl` per call. The script
+runs in [tsbox-node](https://github.com/bbaga/tsbox-node), a sandbox where
+the only reachable functions are the calls the planner's node may make, as
+typed functions such as `api.start_backend_impl({ task, repo })`. Each
+function goes through the same checks as `POST .../interactions/<name>`.
+The planner prompt then lists the TypeScript declarations and one command to
+run a script; several calls can go in one script.
+
+Code mode is on when the optional `@bbaga/tsbox` package is installed
+(`npm ci` installs tsbox-node v0.1.0) and the engine is configured:
+
+```
+TSBOX_ENGINE_PATH=/path/to/tsbox-engine.wasm TSBOX_ENGINE_SHA256=<sha256> node server.js
+```
+
+Build the engine with `make engine` in tsbox-node and print its hash with
+`make engine-hash`. Set `ROUTER_CODE_MODE=0` to keep the `curl` calls anyway.
+Without code mode the prompts are unchanged.
+
+The routes, under `/api/protocol/lines/:id/code` for the line planner and
+`/api/protocol/lines/:id/instances/:iid/code` for a fragment planner:
+`GET api.d.ts`, `POST execute` (`{"code", "input"?}`), `POST scripts`
+(`{"code"}`), `POST scripts/:scriptId/run` (`{"input"?}`) and `GET stats`.
+A script's failures come back in the `error` field of a 200 answer.
+
 ## Markdown browser fixture
 
 Start the local fixture for browser checks:
@@ -803,7 +831,7 @@ interaction with target `source`, or an `arrive` interaction.
 
 **Router variables and caller fields.** The router fills these and never
 accepts them from a caller: `line.*`, `node.*`, `instance.*`, `from.*`,
-`repo.url`, `repo.name`, `router.url`, `router.workerCap`, `source.name`,
+`repo.url`, `repo.name`, `router.url`, `router.workerCap`, `router.codeMode`, `source.name`,
 `source.id`, `source.report`, `source.harness`, `source.session`, `report`,
 `outcome`, `outcome.*`, `integration.*`, `protocol`, `pipeline.*`. Every other `{{name}}` is
 a **caller field**: the caller supplies it, and it must be declared.
