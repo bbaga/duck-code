@@ -1,7 +1,7 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { acceptStateStamp, queueRowLabel, createDraftOwner } = require("../web/pipeline-ui");
+const { acceptStateStamp, queueRowLabel, sendNowRowLabel, createDraftOwner } = require("../web/pipeline-ui");
 
 test("acceptStateStamp compares epoch and revision", () => {
   const cur = { epoch: "a", revision: 5 };
@@ -26,6 +26,14 @@ test("queueRowLabel shortens long text and flattens lines", () => {
   const long = queueRowLabel({ position: 1, text: "x".repeat(60) });
   assert.equal(long, "Cancel queued prompt 1: " + "x".repeat(40) + "…");
   assert.equal(queueRowLabel({ position: 3, text: "a\nb\n\nc" }), "Cancel queued prompt 3: a b c");
+});
+
+test("sendNowRowLabel follows the queueRowLabel format rules", () => {
+  assert.equal(sendNowRowLabel({ position: 2, text: "hello" }), "Send now queued prompt 2: hello");
+  const long = sendNowRowLabel({ position: 1, text: "y".repeat(60) });
+  assert.equal(long, "Send now queued prompt 1: " + "y".repeat(40) + "…");
+  assert.equal(sendNowRowLabel({ position: 3, text: "a\r\nb \n c" }), "Send now queued prompt 3: a b c");
+  assert.equal(sendNowRowLabel(null), "Send now queued prompt undefined: ");
 });
 
 test("draft owner clears only an untouched, unchanged draft", () => {

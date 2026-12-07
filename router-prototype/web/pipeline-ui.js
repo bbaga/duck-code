@@ -1193,6 +1193,13 @@
     return "Cancel queued prompt " + r.position + ": " + short;
   }
 
+  function sendNowRowLabel(row) {
+    const r = row || {};
+    const text = String(r.text || "").replace(/\s+/g, " ").trim();
+    const short = text.length > 40 ? text.slice(0, 40) + "\u2026" : text;
+    return "Send now queued prompt " + r.position + ": " + short;
+  }
+
   // Tracks edits so a response clears the draft only when the user did not touch it.
   function createDraftOwner() {
     let generation = 0;
@@ -1803,6 +1810,7 @@
     promptKeyAction,
     acceptStateStamp,
     queueRowLabel,
+    sendNowRowLabel,
     createDraftOwner,
     isFailedValidator,
     shouldHideValidator,

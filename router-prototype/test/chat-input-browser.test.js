@@ -17,6 +17,7 @@ const STUBS = "window.mermaid = { initialize() {}, run() { return Promise.resolv
   + " window.__posts.push(opts.body);"
   + " if (window.__mode === 'net') return Promise.reject(new TypeError('Failed to fetch'));"
   + " if (window.__mode === '500') return Promise.resolve(new Response(JSON.stringify({ error: 'Queue is broken' }), { status: 500 }));"
+  + " if (window.__mode === '409') return Promise.resolve(new Response(JSON.stringify({ error: 'Run is stopping' }), { status: 409 }));"
   + " if (window.__mode === 'hang') return new Promise((r) => { window.__release = () => r(new Response('{}', { status: 202 })); });"
   + " return __f.call(window, url, opts); };"
   + "window.__emit = (type, data) => window.__es.dispatchEvent(new MessageEvent('dashboard',"
